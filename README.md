@@ -1,0 +1,182 @@
+# flickering-led-driver
+
+Realistic flicker controller for a 12 V flexible-LED-filament lamp, running
+on an ESP32-C3. Produces a single-channel, 24 kHz, logic-level PWM signal
+that a constant-current LED driver can use as a brightness reference.
+
+The firmware is engine-only: the user picks a mode and a dim level, and the
+flicker engine produces a smooth, organic brightness value in `0..=255`
+that gets written to the PWM channel every tick. The actual current
+regulation is left to the external driver hardware (PT4115, XL4015, Meanwell
+LDD, or a custom board), so the firmware does not have to know what
+hardware it ends up driving.
+
+## Hardware
+
+| Pin    | Direction | Notes |
+|--------|-----------|-------|
+| GPIO8  | Output    | PWM to the LED driver's DIM input. 24 kHz, push-pull, 3.3 V. |
+| GPIO9  | Input     | BOOT button on most ESP32-C3 dev boards. Internal pull-up, active-low. |
+
+Power: the LEDs are powered separately from a 12 V rail. The ESP32-C3 is
+typically powered over USB during development. The two power domains share
+ground only — the ESP32 does not see 12 V.
+
+## Quick start
+
+```bash
+cd firmware
+
+# Build and flash (uses /dev/ttyACM0 by default)
+./flash.sh
+
+# Or pass an alternate port
+./flash.sh /dev/ttyUSB0
+
+# Read the boot log and heartbeat
+espflash monitor --chip esp32c3 --port /dev/ttyACM0
+```
+
+After flashing, re-plug the board (or hit the reset button) and you should
+see on the USB serial:
+
+```
+INFO - boot: mode=Candle dim=0.78 dim_step_idx=2 seed=0x38b5fd43
+INFO - tick: mode=Candle dim=0.78 raw=0.73 out=0.21 duty=21%
+INFO - tick: mode=Candle dim=0.78 raw=0.74 out=0.22 duty=22%
+...
+```
+
+`raw` is the linear flicker value, `out` is the gamma-corrected value, and
+`duty` is the actual PWM duty cycle being sent to the LEDC peripheral.
+
+## Build from scratch (no scripts)
+
+The `flash.sh` wrapper handles PATH and the linker for you, but if you
+want to drive `cargo` yourself:
+
+```bash
+# 1) Get the linker on PATH
+export PATH="/home/jonas/.espressif/tools/riscv32-esp-elf/esp-13.2.0_20230928/riscv32-esp-elf/bin:$PATH"
+
+# 2) Build (the esp rust toolchain + cargo config handles the rest)
+cargo build --release
+
+# 3) Flash
+espflash flash --chip esp32c3 --port /dev/ttyACM0 \
+  target/riscv32imc-unknown-none-elf/release/flickering-led-driver
+```
+
+## Host unit tests
+
+The flicker / gamma / dim / mode logic is pure-Rust and host-testable.
+Run them with the included wrapper:
+
+```bash
+cd firmware
+./test.sh
+```
+
+The wrapper uses the stable Rust toolchain (`cargo +stable`) because the
+`esp` toolchain ships a custom `core` that conflicts with the system
+`core` on x86_64 hosts. 15 tests cover the engine's invariants:
+
+- Candle output stays within its brightness window
+- Steady mode is constant and centred
+- Different modes produce different spreads (Fireplace widest, OilLamp narrowest)
+- Gamma is monotonic, in `[0, 1]`, and pulls the low end toward zero
+- Dim curves are bounded, symmetric, and darken at the low end
+- Dim animator reaches its target and re-ramps from the current value
+
+## Modes
+
+The engine ships with five preset modes, each with its own layered-noise
+parameters, brightness window, and rare-event probabilities. Tweak them
+in `firmware/src/mode.rs`.
+
+| # | Name              | Character |
+|---|-------------------|-----------|
+| 0 | Candle            | Default. Gentle, mid-window, occasional dips and small flares. |
+| 1 | Oil Lamp          | More restrained, slower, deeper hues (45–90 % window). |
+| 2 | Fireplace         | Aggressive, large excursions, frequent flares, full 35–100 % window. |
+| 3 | Magical Crystal   | Slow ethereal pulse, long quiet periods, gentle flares, violet-leaning. |
+| 4 | Steady            | No flicker. Output is held at the midpoint of the configured window. |
+
+## Configuration
+
+All tunables live in `firmware/src/`. The most common ones:
+
+- `firmware/src/mode.rs` — per-mode parameters: `min_brightness`,
+  `max_brightness`, slow/medium/fast periods and amplitudes,
+  `flare_per_s`, `dip_per_s`, etc.
+- `firmware/src/gamma.rs` — `GAMMA` constant (default `2.8`) and the
+  `DimCurve` enum (Linear, Quadratic, Cubic, EaseInOut).
+- `firmware/src/main.rs` — `DIM_STEPS` (the values long-press cycles
+  through), `DIM_RAMP_S` (ramp duration), `PWM_FREQUENCY_HZ`.
+
+Editing `mode.rs` and rebuilding is the typical way to tune a mode to
+taste. The boot log and `info!` calls make it easy to see what changed.
+
+## User controls (single button)
+
+The BOOT button on GPIO9 controls everything. All actions persist to
+internal flash so the lamp remembers its state across power cycles.
+
+| Action | Behaviour |
+|--------|-----------|
+| **Short press** | Cycle to the next mode (Candle → OilLamp → Fireplace → Crystal → Steady → Candle). The boot log prints the new mode. |
+| **Long press** (≥ 600 ms) | Advance to the next dim step. The default ladder is `[30, 60, 110, 160, 210, 255]` of 0..=255. Each press ramps the new value over 0.6 s. |
+| **Double-tap** (two short presses within 350 ms) | Reset to defaults: Candle mode, mid dim, gentle ease curve. |
+
+The debounce window is 25 ms, the long-press threshold is 600 ms, and the
+double-tap window is 350 ms. See `firmware/src/button.rs` to change them.
+
+## Output signal
+
+The PWM is configured for 24 kHz at 10-bit hardware resolution. The
+firmware writes a duty cycle in `0..=100` percent (the LEDC public API
+takes a `u8` percent). With the gamma 2.8 applied to the engine output:
+
+- 50 % engine output → ~22 % PWM duty (very dim)
+- 80 % engine output → ~60 % PWM duty
+- 100 % engine output → 100 % PWM duty
+
+If you swap drivers and the linear range is different, edit `GAMMA` in
+`firmware/src/gamma.rs` rather than touching the engine.
+
+## Future driver compatibility
+
+The firmware is hardware-agnostic on the LED side. To swap to a different
+driver (PT4115 with proper level shifting, XL4015 in CC mode, Meanwell LDD,
+or a custom board), the only thing that has to match is the logic-level
+PWM input range (3.3 V CMOS) and the maximum safe frequency. 24 kHz is
+safely above any of these drivers' minimum and below the GPIO's max slew
+rate.
+
+If a future driver needs analog control instead of PWM, replace the
+`channel0.set_duty(...)` call in the main loop with the appropriate DAC
+write. The rest of the engine does not have to change.
+
+## What the project learned
+
+- The PT4115's DIM pin is **not** 12 V tolerant. It accepts logic-level
+  PWM (3.3 V / 5 V). Feeding it 12 V destroyed the module in testing.
+- A constant-current driver does not need a high PWM frequency. 24 kHz
+  is a good compromise: above the filament's thermal time constant so
+  there's no visible beat, and below the GPIO's max slew so the edges
+  stay clean.
+- The medium-frequency band needs at least two detuned partials to
+  avoid a visible repeating pattern. A single sine at 5 Hz looks like a
+  sine wave; three sines with incommensurate periods look like
+  turbulence.
+
+## Toolchain
+
+- Rust: `esp` toolchain (nightly with embedded RISC-V support)
+- `esp-hal` 1.1.1
+- `esp-storage` 0.9.0
+- `esp-bootloader-esp-idf` 0.5.0
+- `esp-println` 0.17.0
+- `ldproxy` not needed (we use `riscv32-esp-elf-gcc` directly)
+- Toolchain locations: `~/.rustup/toolchains/esp/`,
+  `~/.espressif/tools/riscv32-esp-elf/...`

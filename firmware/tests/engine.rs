@@ -1,0 +1,233 @@
+//! Host-side unit tests for the flicker engine.
+//!
+//! Run with: `cargo test --target x86_64-unknown-linux-gnu --tests --no-default-features`
+//!
+//! These tests exercise the same code that runs on the device, so
+//! regressions in the engine are caught on the host.
+
+use flickering_led_driver::dim::DimAnimator;
+use flickering_led_driver::flicker::Flicker;
+use flickering_led_driver::gamma::{gamma, DimCurve};
+use flickering_led_driver::mode::{Mode, ModeParams};
+
+const SAMPLE_DT_S: f32 = 1.0 / 200.0; // 200 Hz engine tick
+
+/// Burn-in for `n` ticks to let the engine reach its natural
+/// distribution. Without this the very first samples are not
+/// representative.
+fn burn_in(f: &mut Flicker, n: u32) {
+    for _ in 0..n {
+        f.tick(SAMPLE_DT_S);
+    }
+}
+
+#[test]
+fn candle_output_stays_within_brightness_window() {
+    let mut f = Flicker::new(Mode::Candle, 0x1234_5678);
+    let p = ModeParams::for_mode(Mode::Candle);
+
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    burn_in(&mut f, 1_000);
+    for _ in 0..10_000 {
+        let v = f.tick(SAMPLE_DT_S);
+        assert!(
+            v >= p.min_brightness - 0.01 && v <= p.max_brightness + 0.01,
+            "out of range: {} (allowed {}..={})",
+            v,
+            p.min_brightness,
+            p.max_brightness
+        );
+        min = min.min(v);
+        max = max.max(v);
+    }
+    // Make sure the engine is actually moving, not just stuck at one
+    // value. A 0.1 spread is the minimum we'd expect from a candle.
+    assert!(max - min > 0.10, "no flicker: min={} max={}", min, max);
+}
+
+#[test]
+fn steady_mode_is_constant() {
+    let mut f = Flicker::new(Mode::Steady, 0xCAFE);
+    burn_in(&mut f, 100);
+    let first = f.tick(SAMPLE_DT_S);
+    for _ in 0..1_000 {
+        let v = f.tick(SAMPLE_DT_S);
+        assert!(
+            (v - first).abs() < 1e-6,
+            "Steady drifted: {} vs {}",
+            v,
+            first
+        );
+    }
+}
+
+#[test]
+fn steady_output_is_midpoint_of_window() {
+    let p = ModeParams::for_mode(Mode::Steady);
+    let mut f = Flicker::new(Mode::Steady, 0);
+    let v = f.tick(SAMPLE_DT_S);
+    let expected = (p.min_brightness + p.max_brightness) * 0.5;
+    assert!((v - expected).abs() < 1e-6);
+}
+
+#[test]
+fn different_modes_produce_different_spreads() {
+    // The slow and medium bands have *different* amplitudes per mode,
+    // so a longer sample window sees different variances even when
+    // the means are similar. We measure spread (max - min) over
+    // 10 000 samples (~50 s of sim time), which is much longer than
+    // any of the mode's slow periods.
+    fn sample_spread(mode: Mode) -> f32 {
+        let mut f = Flicker::new(mode, 0xDEAD_BEEF);
+        burn_in(&mut f, 2_000);
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        for _ in 0..10_000 {
+            let v = f.tick(SAMPLE_DT_S);
+            min = min.min(v);
+            max = max.max(v);
+        }
+        max - min
+    }
+    let candle = sample_spread(Mode::Candle);
+    let fire = sample_spread(Mode::Fireplace);
+    let oil = sample_spread(Mode::OilLamp);
+    // Fireplace has the largest slow+medium amplitudes; it should
+    // produce a wider swing than OilLamp, which is the most
+    // restrained. Candle sits in the middle.
+    assert!(
+        fire > oil,
+        "fire spread {} should exceed oil spread {}",
+        fire,
+        oil
+    );
+    assert!(
+        candle > oil,
+        "candle spread {} should exceed oil spread {}",
+        candle,
+        oil
+    );
+}
+
+#[test]
+fn mode_change_takes_effect_immediately() {
+    let mut f = Flicker::new(Mode::Steady, 0);
+    let v_steady = f.tick(SAMPLE_DT_S);
+    f.set_mode(Mode::Candle);
+    burn_in(&mut f, 100);
+    let v_candle = f.tick(SAMPLE_DT_S);
+    assert!((v_steady - v_candle).abs() > 0.01);
+}
+
+#[test]
+fn gamma_monotonic_and_in_unit_range() {
+    for x in 0..=100 {
+        let v = x as f32 / 100.0;
+        let g = gamma(v);
+        assert!(g >= 0.0 && g <= 1.0, "gamma({}) = {} out of range", v, g);
+        if x > 0 {
+            let g_prev = gamma((x - 1) as f32 / 100.0);
+            assert!(g >= g_prev, "gamma not monotonic at {}", x);
+        }
+    }
+}
+
+#[test]
+fn gamma_pulls_low_end_toward_zero() {
+    // With gamma 2.8, a 0.1 input should map to much less than 0.1
+    // output. If the firmware ever changes the curve, this test
+    // catches the regression.
+    let g = gamma(0.1);
+    assert!(g < 0.01, "gamma(0.1) = {} should be near zero", g);
+}
+
+#[test]
+fn dim_curve_linear_is_identity() {
+    let c = DimCurve::Linear;
+    for x in 0..=100 {
+        let v = x as f32 / 100.0;
+        assert!((c.apply(v) - v).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn dim_curve_ease_in_out_is_symmetric_and_bounded() {
+    let c = DimCurve::EaseInOut;
+    assert!((c.apply(0.0)).abs() < 1e-6);
+    assert!((c.apply(1.0) - 1.0).abs() < 1e-6);
+    assert!((c.apply(0.5) - 0.5).abs() < 1e-6);
+    // Symmetry: c(x) + c(1-x) == 1
+    for x in 1..=99 {
+        let v = x as f32 / 100.0;
+        assert!((c.apply(v) + c.apply(1.0 - v) - 1.0).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn dim_curve_cubic_darkens_low_end() {
+    let c = DimCurve::Cubic;
+    assert!(c.apply(0.5) < 0.5);
+    assert!(c.apply(0.1) < 0.01);
+}
+
+#[test]
+fn dim_animator_reaches_target() {
+    let mut d = DimAnimator::new(0.0, DimCurve::EaseInOut);
+    d.set_target(1.0, 0.5);
+    let mut elapsed = 0.0;
+    while elapsed < 0.5 {
+        d.tick(SAMPLE_DT_S);
+        elapsed += SAMPLE_DT_S;
+    }
+    let v = d.current();
+    assert!((v - 1.0).abs() < 0.05, "animator overshot/undershot: {}", v);
+}
+
+#[test]
+fn dim_animator_reramp_starts_from_current() {
+    // Ramp from 0.0 to 1.0 over 1 s, then 0.5 s in: value should be
+    // ~0.5. Re-target to 0.0 over 1 s; after another 0.5 s, value
+    // should be ~0.25 (half-way from 0.5 to 0.0).
+    let mut d = DimAnimator::new(0.0, DimCurve::Linear);
+    d.set_target(1.0, 1.0);
+    d.tick(0.5);
+    let mid = d.current();
+    assert!((mid - 0.5).abs() < 0.05, "first ramp at midpoint: {}", mid);
+    d.set_target(0.0, 1.0);
+    d.tick(0.5);
+    let v = d.current();
+    assert!(
+        (v - 0.25).abs() < 0.05,
+        "reramp at midpoint should be ~0.25: {}",
+        v
+    );
+}
+
+#[test]
+fn dim_animator_instant_mode() {
+    // Duration 0 = instant. The first tick should already be at the
+    // target.
+    let mut d = DimAnimator::new(0.0, DimCurve::Linear);
+    d.set_target(0.8, 0.0);
+    assert!((d.current() - 0.8).abs() < 1e-6);
+}
+#[test]
+fn all_modes_persist_round_trip() {
+    use flickering_led_driver::mode::Mode::*;
+    for m in [Candle, OilLamp, Fireplace, Crystal, Steady] {
+        let v = m as u8;
+        let round = Mode::from_u8(v).expect("valid mode");
+        assert_eq!(m, round);
+    }
+}
+
+#[test]
+fn mode_count_and_ordering() {
+    let mut m = Mode::default();
+    let order = [Mode::OilLamp, Mode::Fireplace, Mode::Crystal, Mode::Steady, Mode::Candle];
+    for &expected in &order {
+        m = m.next();
+        assert_eq!(m, expected);
+    }
+}

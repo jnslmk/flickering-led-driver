@@ -1,0 +1,12 @@
+# Build artefacts
+firmware/target/
+
+# espflash
+firmware/.flash/
+firmware/.cargo/.flash/
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

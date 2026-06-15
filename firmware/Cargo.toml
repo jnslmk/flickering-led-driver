@@ -1,0 +1,55 @@
+[package]
+name = "flickering-led-driver"
+version = "0.1.0"
+edition = "2021"
+authors = ["jonas"]
+description = "Realistic LED filament flicker lamp controller (ESP32-C3)"
+license = "MIT OR Apache-2.0"
+[features]
+default = ["hal"]
+# `hal` pulls in esp-hal, esp-storage, etc. — only enable when targeting
+# the device. Disabling it lets the pure-logic engine build and test on
+# the host (cargo test --target x86_64-unknown-linux-gnu
+# --no-default-features --features=host).
+hal = [
+    "dep:esp-hal",
+    "dep:esp-storage",
+    "dep:esp-bootloader-esp-idf",
+    "dep:esp-println",
+    "dep:embedded-storage",
+]
+# `host` puts the lib in std mode so unit tests can run. It does not
+# pull in any extra dependencies — it just lifts the `no_std`
+# attribute.
+host = []
+
+[[bin]]
+name = "flickering-led-driver"
+path = "src/main.rs"
+required-features = ["hal"]
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+panic = "abort"
+overflow-checks = false
+
+[profile.dev]
+opt-level = 1
+debug = true
+incremental = true
+
+[dependencies]
+esp-hal = { version = "1.1.1", default-features = false, features = ["esp32c3", "rt", "log-04", "unstable"], optional = true }
+esp-storage = { version = "0.9.0", default-features = false, features = ["esp32c3"], optional = true }
+esp-bootloader-esp-idf = { version = "0.5.0", default-features = false, features = ["esp32c3"], optional = true }
+esp-println = { version = "0.17.0", default-features = false, features = ["esp32c3", "jtag-serial", "log-04"], optional = true }
+log = "0.4"
+embedded-storage = { version = "0.3", optional = true }
+# `libm` is required for the no_std sin/cos in the engine. Always
+# present so the lib can build under either target.
+libm = "0.2"
