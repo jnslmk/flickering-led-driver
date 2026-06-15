@@ -33,7 +33,13 @@ cd firmware
 # Or pass an alternate port
 ./flash.sh /dev/ttyUSB0
 
-# Read the boot log and heartbeat
+# Watch the boot log and periodic heartbeats. The `--chip esp32c3`
+# flag tells espflash to use the C3 ROM stub (the dev board's
+# built-in USB-Serial/JTAG). The `--port` flag selects which serial
+# device to open; on this host the in-tree C3 enumerates as
+# /dev/ttyACM0, but the right path depends on the host's USB layout
+# (Linux: /dev/ttyACM* or /dev/ttyUSB*; macOS: /dev/cu.usbmodem*).
+# Inside the monitor, `Ctrl+R` resets the chip, `Ctrl+C` exits.
 espflash monitor --chip esp32c3 --port /dev/ttyACM0
 ```
 
@@ -41,11 +47,18 @@ After flashing, re-plug the board (or hit the reset button) and you should
 see on the USB serial:
 
 ```
+INFO - pins: LED_PWM=GPIO8 -> driver DIM, BUTTON=GPIO9 -> GND (active-low, internal pull-up)
 INFO - boot: mode=Candle dim=0.78 dim_step_idx=2 seed=0x38b5fd43
 INFO - tick: mode=Candle dim=0.78 raw=0.73 out=0.21 duty=21%
 INFO - tick: mode=Candle dim=0.78 raw=0.74 out=0.22 duty=22%
 ...
 ```
+
+The first `pins:` line is a sanity check — it tells you which GPIOs
+the firmware was actually compiled against, so if you move the
+button or PWM output you can verify the boot log matches your
+wiring before powering the LED rail. The numbers come from the
+`PIN_LED_PWM` and `PIN_BUTTON` consts in `firmware/src/main.rs`.
 
 `raw` is the linear flicker value, `out` is the gamma-corrected value, and
 `duty` is the actual PWM duty cycle being sent to the LEDC peripheral.

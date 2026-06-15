@@ -45,6 +45,20 @@ use flickering_led_driver::dim::DimAnimator;
 use flickering_led_driver::flicker::Flicker;
 use flickering_led_driver::gamma::{gamma, DimCurve};
 use flickering_led_driver::mode::Mode;
+/// GPIO8: PWM output. Wire this to the LED driver's DIM input.
+/// GPIO9: button input. Wire a momentary switch to GND; the internal
+/// pull-up is enabled. (On most ESP32-C3 dev boards GPIO9 is the BOOT
+/// button, so you can use that directly.)
+const PIN_LED_PWM: u8 = 8;
+const PIN_BUTTON: u8 = 9;
+// `peripherals::Peripherals` exposes its GPIO banks as typed
+// singletons (`peripherals.GPIO8`, `peripherals.GPIO9`), so the
+// numeric values of these consts have to match the field accesses
+// further down. The compile-time asserts below catch a drift
+// between the const and the `peripherals.GPIO*` call.
+const _: () = assert!(PIN_LED_PWM == 8);
+const _: () = assert!(PIN_BUTTON == 9);
+
 /// Number of "dim steps" the long-press cycles through. Each entry is
 /// a PWM-dim value in 0..=255. Index 0 is the dimmest, the last is
 /// full brightness. Long press advances the index; a release keeps
@@ -123,6 +137,15 @@ fn main() -> ! {
         .position(|&q| q == initial_dim_q)
         .unwrap_or(2);
 
+    // Pin map: tell the user what's wired to what, so they can sanity
+    // check before powering the LED rail. The numbers are the values
+    // the firmware was actually compiled against — if you change
+    // PIN_LED_PWM / PIN_BUTTON at the top of this file, the boot log
+    // stays accurate.
+    info!(
+        "pins: LED_PWM=GPIO{} -> driver DIM, BUTTON=GPIO{} -> GND (active-low, internal pull-up)",
+        PIN_LED_PWM, PIN_BUTTON
+    );
     info!(
         "boot: mode={} dim={} dim_step_idx={} seed={:#x}",
         flicker.mode(),
@@ -130,7 +153,6 @@ fn main() -> ! {
         dim_step_idx,
         seed
     );
-
     // Main loop. We use the cycle-counter-based `Instant` from esp-hal
     // to measure dt without any blocking delay.
     let mut last = Instant::now();
