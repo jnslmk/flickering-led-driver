@@ -160,6 +160,7 @@ fn main() -> ! {
     // usually a few microseconds and `Duration::as_millis()` would
     // round it to zero on every iteration.
     let mut heartbeat_us: u64 = 0;
+    let mut button_us: u64 = 0;
 
     loop {
         let now = Instant::now();
@@ -169,34 +170,38 @@ fn main() -> ! {
 
         // 1) Drive the button debouncer. Forward its classification to
         //    mode / dim state.
-        let dt_ms = dt.as_millis() as u32;
-        if let Some(press) = button.tick(dt_ms) {
-            match press {
-                Press::Short => {
-                    let next = flicker.mode().next();
-                    flicker.set_mode(next);
-                    info!("mode -> {}", next);
-                    if !store.save(next, (dim.current() * 255.0) as u8) {
-                        warn!("store.save failed");
+        button_us += dt.as_micros() as u64;
+        let dt_ms = (button_us / 1_000) as u32;
+        button_us %= 1_000;
+        if dt_ms > 0 {
+            if let Some(press) = button.tick(dt_ms) {
+                match press {
+                    Press::Short => {
+                        let next = flicker.mode().next();
+                        flicker.set_mode(next);
+                        info!("mode -> {}", next);
+                        if !store.save(next, (dim.current() * 255.0) as u8) {
+                            warn!("store.save failed");
+                        }
                     }
-                }
-                Press::Long => {
-                    dim_step_idx = (dim_step_idx + 1) % DIM_STEPS.len();
-                    let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
-                    dim.set_target(target, DIM_RAMP_S);
-                    info!("dim -> {} (step {})", target, dim_step_idx);
-                    if !store.save(flicker.mode(), (target * 255.0) as u8) {
-                        warn!("store.save failed");
+                    Press::Long => {
+                        dim_step_idx = (dim_step_idx + 1) % DIM_STEPS.len();
+                        let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
+                        dim.set_target(target, DIM_RAMP_S);
+                        info!("dim -> {} (step {})", target, dim_step_idx);
+                        if !store.save(flicker.mode(), (target * 255.0) as u8) {
+                            warn!("store.save failed");
+                        }
                     }
-                }
-                Press::DoubleShort => {
-                    // Reset to defaults: candle mode, mid brightness.
-                    flicker.set_mode(Mode::default());
-                    dim_step_idx = 2;
-                    let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
-                    dim.set_target(target, DIM_RAMP_S);
-                    info!("reset to defaults");
-                    let _ = store.save(Mode::default(), DIM_STEPS[dim_step_idx]);
+                    Press::DoubleShort => {
+                        // Reset to defaults: candle mode, mid brightness.
+                        flicker.set_mode(Mode::default());
+                        dim_step_idx = 2;
+                        let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
+                        dim.set_target(target, DIM_RAMP_S);
+                        info!("reset to defaults");
+                        let _ = store.save(Mode::default(), DIM_STEPS[dim_step_idx]);
+                    }
                 }
             }
         }

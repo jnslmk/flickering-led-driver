@@ -56,7 +56,12 @@ impl Button {
 
         // Debounce: only accept a change if the raw reading has held
         // for DEBOUNCE_MS.
-        let target = if is_pressed { Raw::Pressed } else { Raw::Released };
+        let prev_raw = self.raw;
+        let target = if is_pressed {
+            Raw::Pressed
+        } else {
+            Raw::Released
+        };
         if target != self.raw {
             if self.raw_since_ms == 0 {
                 self.raw_since_ms = dt_ms;
@@ -71,15 +76,18 @@ impl Button {
             self.raw_since_ms = 0;
         }
 
-        // Press event: rising edge (released -> pressed).
-        if target == Raw::Pressed && self.pressed_at_ms.is_none() {
+        // Press event: debounced rising edge (released -> pressed).
+        let just_pressed = prev_raw == Raw::Released && self.raw == Raw::Pressed;
+        if just_pressed {
             self.pressed_at_ms = Some(self.now_ms);
         }
 
-        // Release event: falling edge.
-        let just_released = target == Raw::Released && self.pressed_at_ms.is_some();
+        // Release event: debounced falling edge.
+        let just_released = prev_raw == Raw::Pressed && self.raw == Raw::Released;
         if just_released {
-            let pressed_at = self.pressed_at_ms.take().unwrap();
+            let Some(pressed_at) = self.pressed_at_ms.take() else {
+                return None;
+            };
             let held = self.now_ms.wrapping_sub(pressed_at);
             if held >= LONG_PRESS_MS {
                 return Some(Press::Long);
@@ -98,7 +106,10 @@ impl Button {
         }
 
         // Long press while still held.
-        if let Some(pressed_at) = self.pressed_at_ms {
+        if self.raw == Raw::Pressed {
+            let Some(pressed_at) = self.pressed_at_ms else {
+                return None;
+            };
             let held = self.now_ms.wrapping_sub(pressed_at);
             if held >= LONG_PRESS_MS {
                 // Consume the press so we don't re-emit on release.
