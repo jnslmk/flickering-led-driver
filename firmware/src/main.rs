@@ -71,7 +71,7 @@ fn main() -> ! {
 
     // Seed the flicker PRNG from hardware RNG so different chips
     // start with different flicker patterns.
-    let mut rng = Rng::new();
+    let rng = Rng::new();
     let seed: u32 = rng.random();
     let led_pin = Output::new(
         peripherals.GPIO8,
