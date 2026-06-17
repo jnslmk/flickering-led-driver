@@ -3,6 +3,10 @@
 //! Values are intentionally fixed-size and `no_std` friendly so they can be
 //! persisted to flash and edited from a tiny HTTP API without heap allocation.
 
+use core::fmt::{self, Write as _};
+
+use heapless::String;
+
 use crate::mode::{Mode, ModeParams};
 
 pub const HOSTNAME_MAX_LEN: usize = 32;
@@ -188,4 +192,78 @@ pub fn copy_ascii(src: &str, dst: &mut [u8]) {
 fn read_ascii(bytes: &[u8]) -> &str {
     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     core::str::from_utf8(&bytes[..len]).unwrap_or("")
+}
+
+/// Write a JSON string literal with the standard escape sequences.
+pub fn write_json_string(out: &mut impl fmt::Write, value: &str) -> fmt::Result {
+    out.write_char('"')?;
+    for ch in value.chars() {
+        match ch {
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
+            '\u{08}' => out.write_str("\\b")?,
+            '\u{0C}' => out.write_str("\\f")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            c if c.is_control() => write!(out, "\\u{:04x}", c as u32)?,
+            c => out.write_char(c)?,
+        }
+    }
+    out.write_char('"')
+}
+
+/// Extract and unescape a JSON string field from a flat object body.
+pub fn extract_json_string<const N: usize>(body: &str, key: &str) -> Option<String<N>> {
+    let mut pat = String::<32>::new();
+    let _ = write!(&mut pat, "\"{}\":", key);
+    let start = body.find(pat.as_str())? + pat.len();
+    let bytes = body.as_bytes();
+    let mut i = start;
+    while bytes.get(i).copied()?.is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i).copied()? != b'"' {
+        return None;
+    }
+    i += 1;
+
+    let mut out = String::<N>::new();
+    while i < body.len() {
+        let slice = &body[i..];
+        let ch = slice.chars().next()?;
+        if ch == '"' {
+            return Some(out);
+        }
+        if ch == '\\' {
+            i += 1;
+            let esc = body[i..].chars().next()?;
+            match esc {
+                '"' => out.push('"').ok()?,
+                '\\' => out.push('\\').ok()?,
+                '/' => out.push('/').ok()?,
+                'b' => out.push('\u{08}').ok()?,
+                'f' => out.push('\u{0C}').ok()?,
+                'n' => out.push('\n').ok()?,
+                'r' => out.push('\r').ok()?,
+                't' => out.push('\t').ok()?,
+                'u' => {
+                    let hex = body.get(i + 1..i + 5)?;
+                    let value = u16::from_str_radix(hex, 16).ok()?;
+                    let c = core::char::from_u32(value as u32)?;
+                    out.push(c).ok()?;
+                    i += 4;
+                }
+                _ => return None,
+            }
+            i += esc.len_utf8();
+            continue;
+        }
+        if ch.is_control() {
+            return None;
+        }
+        out.push(ch).ok()?;
+        i += ch.len_utf8();
+    }
+    None
 }

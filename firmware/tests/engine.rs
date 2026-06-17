@@ -5,7 +5,9 @@
 //! These tests exercise the same code that runs on the device, so
 //! regressions in the engine are caught on the host.
 
-use flickering_led_driver::config::{CurvePreset, LampConfig};
+use flickering_led_driver::config::{
+    extract_json_string, write_json_string, CurvePreset, LampConfig,
+};
 use flickering_led_driver::dim::DimAnimator;
 use flickering_led_driver::flicker::Flicker;
 use flickering_led_driver::gamma::{gamma, DimCurve};
@@ -246,6 +248,78 @@ fn default_lamp_config_uses_flash_wifi_defaults() {
     assert_eq!(cfg.ssid_str(), "casino");
     assert_eq!(cfg.password_str(), "casino0805");
     assert_eq!(cfg.hostname_str(), "filament-lamp");
+}
+
+#[test]
+fn json_string_helpers_round_trip_special_characters() {
+    let original = "lamp \"alpha\" \\ blink\n\r\t";
+    let mut encoded = heapless::String::<128>::new();
+    write_json_string(&mut encoded, original).expect("encode json string");
+    assert_eq!(
+        encoded.as_str(),
+        "\"lamp \\\"alpha\\\" \\\\ blink\\n\\r\\t\""
+    );
+
+    let body = {
+        let mut s = heapless::String::<192>::new();
+        use core::fmt::Write as _;
+        write!(
+            &mut s,
+            "{{\"hostname\":{},\"ssid\":{},\"password\":{}}}",
+            encoded, encoded, encoded
+        )
+        .unwrap();
+        s
+    };
+
+    let decoded = extract_json_string::<64>(body.as_str(), "hostname").expect("decode json string");
+    assert_eq!(decoded.as_str(), original);
+    assert_eq!(
+        extract_json_string::<64>(body.as_str(), "ssid")
+            .expect("decode json string")
+            .as_str(),
+        original
+    );
+}
+
+#[test]
+fn json_string_helpers_support_bounded_config_fields() {
+    let mut cfg = LampConfig::default();
+    cfg.hostname = [0; flickering_led_driver::config::HOSTNAME_MAX_LEN];
+    cfg.wifi_ssid = [0; flickering_led_driver::config::WIFI_MAX_LEN];
+    cfg.wifi_password = [0; flickering_led_driver::config::WIFI_MAX_LEN];
+    flickering_led_driver::config::copy_ascii("quote\"slash\\name", &mut cfg.hostname);
+    flickering_led_driver::config::copy_ascii("ssid\"value", &mut cfg.wifi_ssid);
+    flickering_led_driver::config::copy_ascii("pass\\value", &mut cfg.wifi_password);
+
+    let mut json = heapless::String::<256>::new();
+    use core::fmt::Write as _;
+    write!(&mut json, "{{\"hostname\":").unwrap();
+    write_json_string(&mut json, cfg.hostname_str()).unwrap();
+    write!(&mut json, ",\"ssid\":").unwrap();
+    write_json_string(&mut json, cfg.ssid_str()).unwrap();
+    write!(&mut json, ",\"password\":").unwrap();
+    write_json_string(&mut json, cfg.password_str()).unwrap();
+    write!(&mut json, "}}").unwrap();
+
+    assert_eq!(
+        extract_json_string::<64>(json.as_str(), "hostname")
+            .expect("hostname")
+            .as_str(),
+        "quote\"slash\\name"
+    );
+    assert_eq!(
+        extract_json_string::<64>(json.as_str(), "ssid")
+            .expect("ssid")
+            .as_str(),
+        "ssid\"value"
+    );
+    assert_eq!(
+        extract_json_string::<64>(json.as_str(), "password")
+            .expect("password")
+            .as_str(),
+        "pass\\value"
+    );
 }
 
 #[test]
