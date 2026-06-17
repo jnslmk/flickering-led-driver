@@ -1,12 +1,12 @@
 # MikroTik Dynamic DNS Sync Script
 # Upload to router as dynamic-dns-sync.rsc and import:
 #   /import file-name=dynamic-dns-sync.rsc
-# Creates DNS entries (name + name.local) for every bound DHCP lease.
+# Creates DNS entries (name + name.home.arpa) for every bound DHCP lease.
 # Run via scheduler every 60s:
 #   /system scheduler add name=dynamic-dns-sync interval=60s \
 #     on-event="/import file-name=dynamic-dns-sync.rsc"
 
-:local domain "local"
+:local domain "home.arpa"
 
 :foreach lease in=[/ip dhcp-server lease find where status=bound] do={
     :local host [/ip dhcp-server lease get $lease host-name]
@@ -26,7 +26,7 @@
             }
         }
 
-        # FQDN (e.g. filament-lamp.local)
+        # FQDN (e.g. filament-lamp.home.arpa)
         :local existingFqdn [/ip dns static find where name=$fqdn]
         :if ([:len $existingFqdn] = 0) do={
             /ip dns static add name=$fqdn address=$addr type=A ttl=1d

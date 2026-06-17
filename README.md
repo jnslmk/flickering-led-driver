@@ -276,7 +276,7 @@ The script runs every 60 seconds. For every bound DHCP lease that
 has a hostname, it creates two DNS static entries on the router:
 
 - `hostname` -> IP (e.g. `filament-lamp` -> `192.168.88.131`)
-- `hostname.local` -> IP (e.g. `filament-lamp.local` -> `192.168.88.131`)
+- `hostname.home.arpa` -> IP (e.g. `filament-lamp.home.arpa` -> `192.168.88.131`)
 
 Entries are idempotent -- the script won't create duplicates, and it
 updates IPs if a lease changes. DHCP bindings stay dynamic (no static
@@ -288,8 +288,20 @@ falls back to NSS/avahi mDNS. When the system resolver routes
 through a VPN (e.g. Tailscale), `curl --resolve` is used to bypass
 it and hit the LAN DNS directly.
 
-**If DNS still does not resolve from your laptop**: verify the router
-entries directly from the LAN side:
+**If DNS still does not resolve from your laptop**: prefer the
+`home.arpa` name in a browser:
+
+```bash
+http://filament-lamp.home.arpa/
+```
+
+That form is a proper FQDN, so normal client DNS resolution will send
+it to the router. Bare `http://filament-lamp/` only works on clients
+that are configured to forward single-label names to the LAN DNS. If
+you just changed the RouterOS sync script, re-import it on the router
+first so the new `home.arpa` record exists.
+
+To verify the router entries directly from the LAN side:
 
 ```bash
 nslookup filament-lamp 192.168.88.1

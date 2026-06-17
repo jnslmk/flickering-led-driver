@@ -209,33 +209,58 @@ if [[ -n "$DEVICE_IP" ]]; then
 fi
 
 # Hostname resolution: query the default gateway's DNS directly (the
-# MikroTik router has static entries for each lamp hostname). Falls
-# back to NSS/avahi mDNS if router DNS is unavailable.
+# MikroTik router has static entries for each lamp hostname). The
+# browser-friendly form uses a real DNS suffix (`home.arpa`) so the
+# client resolver actually sends the query to unicast DNS. Falls back
+# to NSS/avahi mDNS if router DNS is unavailable.
 DNS_IP=""
+DNS_IP_FQDN=""
+DNS_IP_SHORT=""
 GW="$(ip -4 route show default 2>/dev/null \
     | awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1); exit}')"
+DNS_DOMAIN="${LAMP_DNS_DOMAIN:-home.arpa}"
+DEVICE_DNS_NAME="$DEVICE_HOSTNAME"
+if [[ "$DEVICE_DNS_NAME" != *.* ]]; then
+    DEVICE_DNS_NAME="$DEVICE_DNS_NAME.$DNS_DOMAIN"
+fi
+
 if [[ -n "$GW" ]] && command -v nslookup >/dev/null 2>&1; then
-    DNS_IP="$(nslookup "$DEVICE_HOSTNAME" "$GW" 2>/dev/null \
+    DNS_IP_FQDN="$(nslookup "$DEVICE_DNS_NAME" "$GW" 2>/dev/null \
+              | awk '/^Address:/{addr=$2} END{print addr}')"
+fi
+if [[ -z "$DNS_IP" ]] && [[ -n "$GW" ]] && command -v nslookup >/dev/null 2>&1; then
+    DNS_IP_SHORT="$(nslookup "$DEVICE_HOSTNAME" "$GW" 2>/dev/null \
               | awk '/^Address:/{addr=$2} END{print addr}')"
 fi
 if [[ -z "$DNS_IP" ]] && command -v dig >/dev/null 2>&1 && [[ -n "$GW" ]]; then
-    DNS_IP="$(dig +short "@$GW" "$DEVICE_HOSTNAME" A 2>/dev/null | head -1)"
+    DNS_IP_FQDN="${DNS_IP_FQDN:-$(dig +short "@$GW" "$DEVICE_DNS_NAME" A 2>/dev/null | head -1)}"
 fi
+if [[ -z "$DNS_IP" ]] && command -v dig >/dev/null 2>&1 && [[ -n "$GW" ]]; then
+    DNS_IP_SHORT="${DNS_IP_SHORT:-$(dig +short "@$GW" "$DEVICE_HOSTNAME" A 2>/dev/null | head -1)}"
+fi
+DNS_IP="${DNS_IP_FQDN:-$DNS_IP_SHORT}"
 # Fallback: try NSS / avahi (mDNS)
+if [[ -z "$DNS_IP" ]]; then
+    DNS_IP="$(getent ahosts "$DEVICE_DNS_NAME" 2>/dev/null \
+               | awk 'NR==1{print $1; exit}')"
+fi
 if [[ -z "$DNS_IP" ]]; then
     DNS_IP="$(getent ahosts "$DEVICE_HOSTNAME" 2>/dev/null \
                | awk 'NR==1{print $1; exit}')"
 fi
 if [[ -z "$DNS_IP" ]] && command -v avahi-resolve >/dev/null 2>&1; then
-    DNS_IP="$(avahi-resolve -n "$DEVICE_HOSTNAME.local" 2>/dev/null \
+    DNS_IP="$(avahi-resolve -n "$DEVICE_DNS_NAME" 2>/dev/null \
                | awk '{print $2; exit}')"
 fi
 if [[ -n "$DNS_IP" ]]; then
-    echo "    dns:   $DEVICE_HOSTNAME -> $DNS_IP"
+    echo "    dns:   $DEVICE_DNS_NAME -> $DNS_IP"
+    if [[ -z "$DNS_IP_FQDN" && -n "$DNS_IP_SHORT" ]]; then
+        echo "    note:  router does not yet have $DEVICE_DNS_NAME; re-import firmware/mikrotik-dynamic-dns.rsc"
+    fi
 else
-    echo "    dns:   $DEVICE_HOSTNAME did not resolve"
+    echo "    dns:   $DEVICE_DNS_NAME did not resolve"
 fi
-probe "by hostname" "http://$DEVICE_HOSTNAME/" "$DNS_IP"
+probe "by hostname" "http://$DEVICE_DNS_NAME/" "$DNS_IP"
 
 # If DNS resolved an IP that disagrees with the DHCP IP, flag it.
 if [[ -n "$DEVICE_IP" && -n "$DNS_IP" && "$DEVICE_IP" != "$DNS_IP" ]]; then
