@@ -15,7 +15,7 @@ hardware it ends up driving.
 
 | Pin    | Direction | Notes |
 |--------|-----------|-------|
-| GPIO8  | Output    | PWM to the LED driver's DIM input. 24 kHz, push-pull, 3.3 V. |
+| GPIO21 | Output    | PWM to the LED driver's DIM input. 24 kHz, push-pull, 3.3 V. |
 | GPIO9  | Input     | BOOT button on most ESP32-C3 dev boards. Internal pull-up, active-low. |
 
 Power: the LEDs are powered separately from a 12 V rail. The ESP32-C3 is
@@ -51,7 +51,7 @@ After flashing, re-plug the board (or hit the reset button) and you should
 see on the USB serial:
 
 ```
-INFO - pins: LED_PWM=GPIO8 -> driver DIM, BUTTON=GPIO9 -> GND (active-low, internal pull-up)
+INFO - pins: LED_PWM=GPIO21 -> driver DIM, BUTTON=GPIO9 -> GND (active-low, internal pull-up)
 INFO - boot: mode=Candle dim=0.78 dim_step_idx=2 seed=0x38b5fd43
 INFO - tick: mode=Candle dim=0.78 raw=0.73 out=0.21 duty=21%
 INFO - tick: mode=Candle dim=0.78 raw=0.74 out=0.22 duty=22%
@@ -243,6 +243,12 @@ slot, marks that slot bootable, and reboots.
 `firmware/flash.sh` also flashes an OTA-capable partition table and boots the
 factory slot, so the very first USB flash already prepares the device for
 subsequent WiFi updates.
+
+For a one-command upload from the host, use:
+
+```bash
+./firmware/ota.sh http://filament-lamp.local
+```
 
 ### WASM for the Web UI?
 

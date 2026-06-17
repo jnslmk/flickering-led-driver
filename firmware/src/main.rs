@@ -3,7 +3,7 @@
 //! Hardware
 //! --------
 //! - **ESP32-C3** (4 MB flash, RISC-V).
-//! - **PWM output**: `GPIO8` -> LED driver DIM input. The driver is
+//! - **PWM output**: `GPIO21` -> LED driver DIM input. The driver is
 //!   expected to be a constant-current sink with a logic-level PWM
 //!   input; the firmware produces a 24 kHz, 0..100 % duty.
 //! - **Button**: `GPIO9` (active-low, internal pull-up). Short press
@@ -71,9 +71,9 @@ use flickering_led_driver::flicker::Flicker;
 use flickering_led_driver::gamma::{gamma, DimCurve};
 use flickering_led_driver::mode::Mode;
 
-const PIN_LED_PWM: u8 = 8;
+const PIN_LED_PWM: u8 = 21;
 const PIN_BUTTON: u8 = 9;
-const _: () = assert!(PIN_LED_PWM == 8);
+const _: () = assert!(PIN_LED_PWM == 21);
 const _: () = assert!(PIN_BUTTON == 9);
 
 const DIM_STEPS: [u8; 6] = [30, 60, 110, 160, 210, 255];
@@ -125,7 +125,7 @@ async fn main(spawner: Spawner) -> ! {
     let seed: u32 = rng.random();
 
     let led_pin = Output::new(
-        peripherals.GPIO8,
+        peripherals.GPIO21,
         esp_hal::gpio::Level::Low,
         OutputConfig::default(),
     );
