@@ -65,7 +65,9 @@ use esp_bootloader_esp_idf::{
     ota_updater::OtaUpdater,
     partitions::{self, AppPartitionSubType, PartitionType},
 };
-use flickering_led_driver::config::{copy_ascii, LampConfig, SyncRole};
+use flickering_led_driver::config::{
+    copy_ascii, extract_json_string, write_json_string, LampConfig, SyncRole,
+};
 use flickering_led_driver::dim::DimAnimator;
 use flickering_led_driver::flicker::Flicker;
 use flickering_led_driver::gamma::{gamma, DimCurve};
@@ -585,11 +587,7 @@ fn build_config_json(
     if let Some(persisted) = persisted {
         let _ = write!(&mut out, ",\"persisted\":{}", persisted);
     }
-    let _ = write!(
-        &mut out,
-        ",\"dirty\":{},\"config\":",
-        current != saved
-    );
+    let _ = write!(&mut out, ",\"dirty\":{},\"config\":", current != saved);
     let _ = write_lamp_config_json(&mut out, &current);
     let _ = write!(&mut out, ",\"saved\":");
     let _ = write_lamp_config_json(&mut out, &saved);
@@ -604,17 +602,18 @@ fn build_config_json(
     out
 }
 
-fn write_lamp_config_json(
-    out: &mut heapless::String<2048>,
-    cfg: &LampConfig,
-) -> core::fmt::Result {
+fn write_lamp_config_json(out: &mut heapless::String<2048>, cfg: &LampConfig) -> core::fmt::Result {
+    write!(out, "{{\"hostname\":")?;
+    write_json_string(out, cfg.hostname_str())?;
+    write!(out, ",\"ssid\":")?;
+    write_json_string(out, cfg.ssid_str())?;
+    write!(out, ",\"password\":")?;
+    write_json_string(out, cfg.password_str())?;
+    write!(out, ",\"mode\":")?;
+    write_json_string(out, cfg.effect.mode.name())?;
     write!(
         out,
-        "{{\"hostname\":\"{}\",\"ssid\":\"{}\",\"password\":\"{}\",\"mode\":\"{}\",\"syncRole\":\"{:?}\",\"effect\":{{\"speed\":{},\"amplitude\":{},\"min\":{},\"max\":{},\"timingScale\":{},\"curve\":[",
-        cfg.hostname_str(),
-        cfg.ssid_str(),
-        cfg.password_str(),
-        cfg.effect.mode.name(),
+        ",\"syncRole\":\"{:?}\",\"effect\":{{\"speed\":{},\"amplitude\":{},\"min\":{},\"max\":{},\"timingScale\":{},\"curve\":[",
         cfg.sync_role,
         cfg.effect.speed,
         cfg.effect.amplitude,
@@ -818,13 +817,7 @@ async fn handle_ota_upload(
             "{{\"ok\":false,\"error\":\"flash erase failed\",\"reason\":\"{}\"}}",
             reason
         );
-        write_response(
-            socket,
-            500,
-            "application/json",
-            json.as_str(),
-        )
-        .await;
+        write_response(socket, 500, "application/json", json.as_str()).await;
         return;
     }
 
@@ -927,17 +920,17 @@ fn apply_config_body(body: &str, cfg: &mut LampConfig) {
         cfg.effect.mode = mode;
         cfg.effect.params = flickering_led_driver::mode::ModeParams::for_mode(mode);
     }
-    if let Some(v) = extract_json_str(body, "hostname") {
-        copy_ascii(v, &mut cfg.hostname);
+    if let Some(v) = extract_json_string::<64>(body, "hostname") {
+        copy_ascii(v.as_str(), &mut cfg.hostname);
     }
-    if let Some(v) = extract_json_str(body, "ssid") {
-        copy_ascii(v, &mut cfg.wifi_ssid);
+    if let Some(v) = extract_json_string::<64>(body, "ssid") {
+        copy_ascii(v.as_str(), &mut cfg.wifi_ssid);
     }
-    if let Some(v) = extract_json_str(body, "password") {
-        copy_ascii(v, &mut cfg.wifi_password);
+    if let Some(v) = extract_json_string::<64>(body, "password") {
+        copy_ascii(v.as_str(), &mut cfg.wifi_password);
     }
-    if let Some(v) = extract_json_str(body, "syncRole") {
-        cfg.sync_role = match v {
+    if let Some(v) = extract_json_string::<32>(body, "syncRole") {
+        cfg.sync_role = match v.as_str() {
             "Main" => SyncRole::Main,
             "Follower" => SyncRole::Follower,
             _ => SyncRole::Standalone,
@@ -964,20 +957,6 @@ fn apply_config_body(body: &str, cfg: &mut LampConfig) {
     cfg.effect.sanitize();
 }
 
-fn extract_json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    let start_pat = match key {
-        "ssid" => "\"ssid\":\"",
-        "password" => "\"password\":\"",
-        "hostname" => "\"hostname\":\"",
-        "syncRole" => "\"syncRole\":\"",
-        _ => return None,
-    };
-    let start = body.find(start_pat)? + start_pat.len();
-    let rest = &body[start..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
-}
-
 fn extract_json_num(body: &str, key: &str) -> Option<f32> {
     let mut pat = heapless::String::<32>::new();
     let _ = write!(&mut pat, "\"{}\":", key);
@@ -991,8 +970,9 @@ fn extract_json_num(body: &str, key: &str) -> Option<f32> {
 
 fn extract_json_curve(
     body: &str,
-) -> Option<[flickering_led_driver::config::CurvePoint; flickering_led_driver::config::CURVE_POINT_COUNT]>
-{
+) -> Option<
+    [flickering_led_driver::config::CurvePoint; flickering_led_driver::config::CURVE_POINT_COUNT],
+> {
     let start = body.find("\"curve\":[")? + "\"curve\":[".len();
     let mut rest = &body[start..];
     let mut curve = [flickering_led_driver::config::CurvePoint::new(0.0, 0.0);
