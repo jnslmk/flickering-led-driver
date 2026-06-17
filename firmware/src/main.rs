@@ -405,7 +405,23 @@ async fn read_http_request(
 ) -> usize {
     let mut len = 0;
     loop {
-        if header_end(&request[..len]).is_some() || len == request.len() {
+        if let Some(head_end) = header_end(&request[..len]) {
+            let first = core::str::from_utf8(&request[..head_end])
+                .ok()
+                .and_then(|head| head.lines().next())
+                .unwrap_or("");
+            if first.starts_with("POST /api/ota ") {
+                return len;
+            }
+            let expected = core::str::from_utf8(&request[..head_end])
+                .ok()
+                .and_then(content_length)
+                .map(|body_len| (head_end + 4).saturating_add(body_len))
+                .unwrap_or(head_end + 4);
+            if len >= expected || len == request.len() {
+                return len;
+            }
+        } else if len == request.len() {
             return len;
         }
         let n = socket.read(&mut request[len..]).await.unwrap_or(0);
