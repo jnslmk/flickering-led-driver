@@ -62,7 +62,7 @@ esp-alloc = { version = "0.10.0", optional = true }
 esp-rtos = { version = "0.3.0", default-features = false, features = ["esp32c3", "esp-radio", "embassy", "log-04"], optional = true }
 esp-radio = { version = "0.18.0", default-features = false, features = ["esp32c3", "wifi", "log-04", "unstable"], optional = true }
 embassy-executor = { version = "0.10.0", optional = true }
-embassy-net = { version = "0.9.1", default-features = false, features = ["dhcpv4", "dhcpv4-hostname", "medium-ethernet", "tcp"], optional = true }
+embassy-net = { version = "0.9.1", default-features = false, features = ["dhcpv4", "dhcpv4-hostname", "medium-ethernet", "multicast", "tcp", "udp"], optional = true }
 embassy-time = { version = "0.5.1", optional = true }
 static_cell = { version = "2.1.0", optional = true }
 embedded-io-async = { version = "0.7", optional = true }

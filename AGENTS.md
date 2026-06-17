@@ -36,10 +36,10 @@ web UI for control.
 
 - WiFi credentials and hostname come from `LAMP_WIFI_SSID`,
   `LAMP_WIFI_PASSWORD`, and `LAMP_HOSTNAME`.
-- Hostname resolution relies on router DNS; mDNS is intentionally not used.
-- The earlier full mDNS attempt did not fit in ESP32-C3 RAM/flash budget.
-  If browser-friendly hostnames are needed again, prefer a very small custom
-  responder or router-side DNS sync instead of pulling in a heavier mDNS stack.
+- Hostname resolution prefers router DNS, but the firmware now also ships a
+  minimal mDNS responder for `hostname.local`.
+- The earlier full mDNS attempt did not fit in ESP32-C3 RAM/flash budget, so
+  avoid pulling in a heavier mDNS stack unless the footprint has been rechecked.
 
 ## Persistence and API
 

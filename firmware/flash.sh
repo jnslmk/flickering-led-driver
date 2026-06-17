@@ -216,6 +216,7 @@ fi
 DNS_IP=""
 DNS_IP_FQDN=""
 DNS_IP_SHORT=""
+MDNS_IP=""
 GW="$(ip -4 route show default 2>/dev/null \
     | awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1); exit}')"
 DNS_DOMAIN="${LAMP_DNS_DOMAIN:-home.arpa}"
@@ -223,6 +224,7 @@ DEVICE_DNS_NAME="$DEVICE_HOSTNAME"
 if [[ "$DEVICE_DNS_NAME" != *.* ]]; then
     DEVICE_DNS_NAME="$DEVICE_DNS_NAME.$DNS_DOMAIN"
 fi
+DEVICE_MDNS_NAME="${DEVICE_HOSTNAME}.local"
 
 if [[ -n "$GW" ]] && command -v nslookup >/dev/null 2>&1; then
     DNS_IP_FQDN="$(nslookup "$DEVICE_DNS_NAME" "$GW" 2>/dev/null \
@@ -261,6 +263,27 @@ else
     echo "    dns:   $DEVICE_DNS_NAME did not resolve"
 fi
 probe "by hostname" "http://$DEVICE_DNS_NAME/" "$DNS_IP"
+
+if [[ -n "$DEVICE_MDNS_NAME" ]]; then
+    if [[ -n "$GW" ]] && command -v nslookup >/dev/null 2>&1; then
+        MDNS_IP="$(nslookup "$DEVICE_MDNS_NAME" "$GW" 2>/dev/null \
+                   | awk '/^Address:/{addr=$2} END{print addr}')"
+    fi
+    if [[ -z "$MDNS_IP" ]]; then
+        MDNS_IP="$(getent ahosts "$DEVICE_MDNS_NAME" 2>/dev/null \
+                   | awk 'NR==1{print $1; exit}')"
+    fi
+    if [[ -z "$MDNS_IP" ]] && command -v avahi-resolve >/dev/null 2>&1; then
+        MDNS_IP="$(avahi-resolve -n "$DEVICE_MDNS_NAME" 2>/dev/null \
+                   | awk '{print $2; exit}')"
+    fi
+    if [[ -n "$MDNS_IP" ]]; then
+        echo "    mdns:  $DEVICE_MDNS_NAME -> $MDNS_IP"
+    else
+        echo "    mdns:  $DEVICE_MDNS_NAME did not resolve"
+    fi
+    probe "by mdns" "http://$DEVICE_MDNS_NAME/" "$MDNS_IP"
+fi
 
 # If DNS resolved an IP that disagrees with the DHCP IP, flag it.
 if [[ -n "$DEVICE_IP" && -n "$DNS_IP" && "$DEVICE_IP" != "$DNS_IP" ]]; then

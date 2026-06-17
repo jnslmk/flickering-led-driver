@@ -54,6 +54,7 @@ use log::{info, warn};
 use static_cell::StaticCell;
 
 mod button;
+mod mdns;
 mod storage;
 
 use crate::button::{Button, Press};
@@ -218,12 +219,13 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         wifi_interface,
         net_config,
-        mk_static!(StackResources<4>, StackResources::<4>::new()),
+        mk_static!(StackResources<5>, StackResources::<5>::new()),
         net_seed,
     );
 
     spawner.spawn(connection(controller).unwrap());
     spawner.spawn(net_task(runner).unwrap());
+    spawner.spawn(mdns_task(stack).unwrap());
     spawner.spawn(web_task(stack).unwrap());
     spawner.spawn(web_task(stack).unwrap());
     spawner.spawn(web_task(stack).unwrap());
@@ -369,6 +371,11 @@ async fn net_task(mut runner: Runner<'static, Interface<'static>>) {
     runner.run().await
 }
 
+#[embassy_executor::task]
+async fn mdns_task(stack: Stack<'static>) {
+    mdns::run(stack).await
+}
+
 #[embassy_executor::task(pool_size = 3)]
 async fn web_task(stack: Stack<'static>) {
     stack.wait_config_up().await;
@@ -415,10 +422,7 @@ fn header_end(req: &[u8]) -> Option<usize> {
 
 fn request_first_line(req: &[u8]) -> Option<&str> {
     let head_end = header_end(req)?;
-    core::str::from_utf8(&req[..head_end])
-        .ok()?
-        .lines()
-        .next()
+    core::str::from_utf8(&req[..head_end]).ok()?.lines().next()
 }
 
 fn request_headers(req: &[u8]) -> Option<&str> {
@@ -588,7 +592,11 @@ fn ota_activate(slot: AppPartitionSubType) -> bool {
     with_store(|store| {
         let mut partition_table = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
         let mut updater = OtaUpdater::new(store.flash_mut(), &mut partition_table).ok()?;
-        updater.ota_data().ok()?.set_current_app_partition(slot).ok()?;
+        updater
+            .ota_data()
+            .ok()?
+            .set_current_app_partition(slot)
+            .ok()?;
         updater
             .ota_data()
             .ok()?
@@ -657,14 +665,15 @@ async fn handle_ota_upload(
         let _ = write!(
             &mut json,
             "{{\"ok\":false,\"error\":\"firmware too large\",\"capacity\":{},\"requested\":{}}}",
-            capacity,
-            content_length
+            capacity, content_length
         );
         write_response(socket, 413, "application/json", json.as_str()).await;
         return;
     }
 
-    let body = header_end(req).and_then(|i| req.get(i + 4..)).unwrap_or(&[]);
+    let body = header_end(req)
+        .and_then(|i| req.get(i + 4..))
+        .unwrap_or(&[]);
     let mut received = 0usize;
     let mut pending = [0u8; 4096];
     let mut pending_len = 0usize;

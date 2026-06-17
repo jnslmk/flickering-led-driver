@@ -289,17 +289,17 @@ through a VPN (e.g. Tailscale), `curl --resolve` is used to bypass
 it and hit the LAN DNS directly.
 
 **If DNS still does not resolve from your laptop**: prefer the
-`home.arpa` name in a browser:
+`*.local` name in a browser:
 
 ```bash
-http://filament-lamp.home.arpa/
+http://filament-lamp-1.local/
 ```
 
-That form is a proper FQDN, so normal client DNS resolution will send
-it to the router. Bare `http://filament-lamp/` only works on clients
-that are configured to forward single-label names to the LAN DNS. If
-you just changed the RouterOS sync script, re-import it on the router
-first so the new `home.arpa` record exists.
+That form uses mDNS, so the lamp answers it directly without needing
+router DNS. Bare `http://filament-lamp/` only works on clients that are
+configured to forward single-label names to the LAN DNS. If you just
+changed the RouterOS sync script, re-import it on the router first so
+the `home.arpa` record exists too.
 
 To verify the router entries directly from the LAN side:
 
@@ -309,4 +309,7 @@ dig +short @192.168.88.1 filament-lamp A
 ```
 
 If those commands resolve but `http://filament-lamp/` does not, the
-problem is on the client resolver path rather than in RouterOS.
+problem is on the client resolver path rather than in RouterOS. For
+the mDNS path, `getent hosts filament-lamp-1.local` should resolve to
+the lamp's IP and `curl http://filament-lamp-1.local/` should return
+the control page.
