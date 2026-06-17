@@ -79,11 +79,10 @@ const _: () = assert!(PIN_BUTTON == 9);
 const DIM_STEPS: [u8; 6] = [30, 60, 110, 160, 210, 255];
 const DIM_RAMP_S: f32 = 0.6;
 const PWM_FREQUENCY_HZ: u32 = 24_000;
-const NO_MODE_REQUEST: u8 = 0xFF;
 
-static REQUESTED_MODE: AtomicU8 = AtomicU8::new(NO_MODE_REQUEST);
-static CURRENT_MODE: AtomicU8 = AtomicU8::new(Mode::Candle as u8);
+static CURRENT_DIM_Q: AtomicU8 = AtomicU8::new(200);
 static CURRENT_CONFIG: Mutex<RefCell<Option<LampConfig>>> = Mutex::new(RefCell::new(None));
+static SAVED_CONFIG: Mutex<RefCell<Option<LampConfig>>> = Mutex::new(RefCell::new(None));
 static PENDING_CONFIG: Mutex<RefCell<Option<LampConfig>>> = Mutex::new(RefCell::new(None));
 static STORE: Mutex<RefCell<Option<Store<'static>>>> = Mutex::new(RefCell::new(None));
 
@@ -159,11 +158,11 @@ async fn main(spawner: Spawner) -> ! {
         .load_config()
         .unwrap_or_else(|| (LampConfig::default(), 200));
     set_store(store);
-    let initial_mode = lamp_config.effect.mode;
-    CURRENT_MODE.store(initial_mode as u8, Ordering::Relaxed);
     set_current_config(lamp_config);
+    set_saved_config(lamp_config);
+    CURRENT_DIM_Q.store(initial_dim_q, Ordering::Relaxed);
     let initial_dim = initial_dim_q as f32 / 255.0;
-    let mut flicker = Flicker::new(initial_mode, seed);
+    let mut flicker = Flicker::new(lamp_config.effect.mode, seed);
     flicker.set_effect_config(lamp_config.effect);
     let mut dim = DimAnimator::new(initial_dim, DimCurve::EaseInOut);
     dim.set_target(initial_dim, DIM_RAMP_S);
@@ -250,15 +249,10 @@ async fn main(spawner: Spawner) -> ! {
         last = now;
         let dt_s = dt.as_micros() as f32 / 1_000_000.0;
 
-        let requested = REQUESTED_MODE.load(Ordering::Relaxed);
-        if requested != NO_MODE_REQUEST {
-            REQUESTED_MODE.store(NO_MODE_REQUEST, Ordering::Relaxed);
-        }
         if let Some(mut cfg) = take_pending_config() {
             cfg.effect.sanitize();
             lamp_config = cfg;
             flicker.set_effect_config(lamp_config.effect);
-            CURRENT_MODE.store(lamp_config.effect.mode as u8, Ordering::Relaxed);
             set_current_config(lamp_config);
             info!(
                 "config -> mode={} hostname={} ssid={} (REST)",
@@ -266,19 +260,6 @@ async fn main(spawner: Spawner) -> ! {
                 lamp_config.hostname_str(),
                 lamp_config.ssid_str()
             );
-            if !save_config_via_store(&lamp_config, (dim.current() * 255.0) as u8) {
-                warn!("store.save_config failed");
-            }
-        } else if let Some(next) = Mode::from_u8(requested) {
-            lamp_config.effect.mode = next;
-            lamp_config.effect.params = flickering_led_driver::mode::ModeParams::for_mode(next);
-            flicker.set_effect_config(lamp_config.effect);
-            CURRENT_MODE.store(next as u8, Ordering::Relaxed);
-            set_current_config(lamp_config);
-            info!("mode -> {} (REST)", next);
-            if !save_config_via_store(&lamp_config, (dim.current() * 255.0) as u8) {
-                warn!("store.save_config failed");
-            }
         }
 
         button_us += dt.as_micros() as u64;
@@ -293,11 +274,12 @@ async fn main(spawner: Spawner) -> ! {
                         lamp_config.effect.params =
                             flickering_led_driver::mode::ModeParams::for_mode(next);
                         flicker.set_effect_config(lamp_config.effect);
-                        CURRENT_MODE.store(next as u8, Ordering::Relaxed);
                         set_current_config(lamp_config);
                         info!("mode -> {}", next);
                         if !save_config_via_store(&lamp_config, (dim.current() * 255.0) as u8) {
                             warn!("store.save failed");
+                        } else {
+                            set_saved_config(lamp_config);
                         }
                     }
                     Press::Long => {
@@ -307,19 +289,26 @@ async fn main(spawner: Spawner) -> ! {
                         info!("dim -> {} (step {})", target, dim_step_idx);
                         if !save_config_via_store(&lamp_config, (target * 255.0) as u8) {
                             warn!("store.save failed");
+                        } else {
+                            set_saved_config(lamp_config);
                         }
+                        CURRENT_DIM_Q.store(DIM_STEPS[dim_step_idx], Ordering::Relaxed);
                     }
                     Press::DoubleShort => {
                         lamp_config.effect =
                             flickering_led_driver::config::EffectConfig::preset(Mode::default());
                         flicker.set_effect_config(lamp_config.effect);
-                        CURRENT_MODE.store(Mode::default() as u8, Ordering::Relaxed);
                         set_current_config(lamp_config);
                         dim_step_idx = 2;
                         let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
                         dim.set_target(target, DIM_RAMP_S);
                         info!("reset to defaults");
-                        let _ = save_config_via_store(&lamp_config, DIM_STEPS[dim_step_idx]);
+                        if !save_config_via_store(&lamp_config, DIM_STEPS[dim_step_idx]) {
+                            warn!("store.save failed");
+                        } else {
+                            set_saved_config(lamp_config);
+                        }
+                        CURRENT_DIM_Q.store(DIM_STEPS[dim_step_idx], Ordering::Relaxed);
                     }
                 }
             }
@@ -333,6 +322,7 @@ async fn main(spawner: Spawner) -> ! {
         let duty_pct = duty_pct.clamp(0, 100) as u8;
         let _ = channel0.set_duty(duty_pct);
         dim.tick(dt_s);
+        CURRENT_DIM_Q.store((dim.current() * 255.0 + 0.5) as u8, Ordering::Relaxed);
 
         heartbeat_us = heartbeat_us.saturating_add(dt.as_micros());
         if heartbeat_us >= 5_000_000 {
@@ -492,11 +482,29 @@ async fn handle_http(req: &[u8], socket: &mut embassy_net::tcp::TcpSocket<'_>) {
     } else if first.starts_with("GET /api/effect") || first.starts_with("POST /api/effect") {
         let mode = parse_mode(first).or_else(|| parse_mode(body_text));
         respond_mode(socket, mode).await;
-    } else if first.starts_with("PUT /api/config") || first.starts_with("POST /api/config") {
+    } else if first.starts_with("PUT /api/config") {
         let mut cfg = get_current_config();
         apply_config_body(body_text, &mut cfg);
         stage_config(cfg);
-        respond_config_saved(socket, cfg).await;
+        respond_config_snapshot(socket, cfg, false, true, None).await;
+    } else if first.starts_with("POST /api/config") {
+        let mut cfg = get_current_config();
+        apply_config_body(body_text, &mut cfg);
+        stage_config(cfg);
+        let dim_q = current_dim_q();
+        if save_config_via_store(&cfg, dim_q) {
+            set_saved_config(cfg);
+            respond_config_snapshot(socket, cfg, true, true, None).await;
+        } else {
+            let json = build_config_json(
+                cfg,
+                get_saved_config(),
+                false,
+                Some(false),
+                Some("store.save_config failed"),
+            );
+            write_response(socket, 500, "application/json", json.as_str()).await;
+        }
     } else if first.starts_with("POST /api/ota ") {
         handle_ota_upload(req, headers, socket).await;
     } else {
@@ -504,20 +512,8 @@ async fn handle_http(req: &[u8], socket: &mut embassy_net::tcp::TcpSocket<'_>) {
     }
 }
 
-fn config_json() -> heapless::String<768> {
-    let mut lamp = get_current_config();
-    if let Some(mode) = Mode::from_u8(CURRENT_MODE.load(Ordering::Relaxed)) {
-        lamp.effect.mode = mode;
-    }
-    let mut out = heapless::String::new();
-    let _ = write!(
-        &mut out,
-        "{{\"hostname\":\"{}\",\"ssid\":\"{}\",\"mode\":\"{}\",\"syncRole\":\"{:?}\",\"effect\":{{\"speed\":{},\"amplitude\":{},\"min\":{},\"max\":{},\"timingScale\":{}}},\"api\":{{\"effect\":\"/api/effect?mode=Candle\",\"ota\":\"/api/ota\"}}}}",
-        lamp.hostname_str(), lamp.ssid_str(), lamp.effect.mode.name(), lamp.sync_role,
-        lamp.effect.speed, lamp.effect.amplitude, lamp.effect.params.min_brightness,
-        lamp.effect.params.max_brightness, lamp.effect.timing_scale
-    );
-    out
+fn config_json() -> heapless::String<2048> {
+    build_config_json(get_current_config(), get_saved_config(), true, None, None)
 }
 
 fn get_current_config() -> LampConfig {
@@ -534,12 +530,31 @@ fn set_current_config(cfg: LampConfig) {
     critical_section::with(|cs| CURRENT_CONFIG.borrow_ref_mut(cs).replace(cfg));
 }
 
+fn get_saved_config() -> LampConfig {
+    critical_section::with(|cs| {
+        SAVED_CONFIG
+            .borrow_ref(cs)
+            .as_ref()
+            .copied()
+            .unwrap_or_else(LampConfig::default)
+    })
+}
+
+fn set_saved_config(cfg: LampConfig) {
+    critical_section::with(|cs| SAVED_CONFIG.borrow_ref_mut(cs).replace(cfg));
+}
+
 fn stage_config(cfg: LampConfig) {
+    set_current_config(cfg);
     critical_section::with(|cs| PENDING_CONFIG.borrow_ref_mut(cs).replace(cfg));
 }
 
 fn take_pending_config() -> Option<LampConfig> {
     critical_section::with(|cs| PENDING_CONFIG.borrow_ref_mut(cs).take())
+}
+
+fn current_dim_q() -> u8 {
+    CURRENT_DIM_Q.load(Ordering::Relaxed)
 }
 
 fn set_store(store: Store<'static>) {
@@ -556,6 +571,75 @@ fn with_store<R>(f: impl FnOnce(&mut Store<'static>) -> R) -> Option<R> {
 
 fn save_config_via_store(cfg: &LampConfig, dim_q: u8) -> bool {
     with_store(|store| store.save_config(cfg, dim_q)).unwrap_or(false)
+}
+
+fn build_config_json(
+    current: LampConfig,
+    saved: LampConfig,
+    ok: bool,
+    persisted: Option<bool>,
+    error: Option<&str>,
+) -> heapless::String<2048> {
+    let mut out = heapless::String::<2048>::new();
+    let _ = write!(&mut out, "{{\"ok\":{}", ok);
+    if let Some(persisted) = persisted {
+        let _ = write!(&mut out, ",\"persisted\":{}", persisted);
+    }
+    let _ = write!(
+        &mut out,
+        ",\"dirty\":{},\"config\":",
+        current != saved
+    );
+    let _ = write_lamp_config_json(&mut out, &current);
+    let _ = write!(&mut out, ",\"saved\":");
+    let _ = write_lamp_config_json(&mut out, &saved);
+    if let Some(error) = error {
+        let _ = write!(&mut out, ",\"error\":\"{}\"", error);
+    }
+    let _ = write!(
+        &mut out,
+        ",\"api\":{{\"effect\":\"/api/effect?mode={}\",\"config\":\"/api/config\",\"ota\":\"/api/ota\"}}}}",
+        effect_api_mode(current.effect.mode)
+    );
+    out
+}
+
+fn write_lamp_config_json(
+    out: &mut heapless::String<2048>,
+    cfg: &LampConfig,
+) -> core::fmt::Result {
+    write!(
+        out,
+        "{{\"hostname\":\"{}\",\"ssid\":\"{}\",\"password\":\"{}\",\"mode\":\"{}\",\"syncRole\":\"{:?}\",\"effect\":{{\"speed\":{},\"amplitude\":{},\"min\":{},\"max\":{},\"timingScale\":{},\"curve\":[",
+        cfg.hostname_str(),
+        cfg.ssid_str(),
+        cfg.password_str(),
+        cfg.effect.mode.name(),
+        cfg.sync_role,
+        cfg.effect.speed,
+        cfg.effect.amplitude,
+        cfg.effect.params.min_brightness,
+        cfg.effect.params.max_brightness,
+        cfg.effect.timing_scale
+    )?;
+    for (i, point) in cfg.effect.curve.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?;
+        }
+        write!(out, "{{\"t\":{},\"v\":{}}}", point.t, point.v)?;
+    }
+    write!(out, "]}}}}")
+}
+
+fn effect_api_mode(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Candle => "Candle",
+        Mode::OilLamp => "Oil%20Lamp",
+        Mode::Fireplace => "Fireplace",
+        Mode::Crystal => "Crystal",
+        Mode::Steady => "Steady",
+        Mode::CurveEditor => "Curve%20Editor",
+    }
 }
 
 fn ota_slot_name(slot: AppPartitionSubType) -> &'static str {
@@ -604,17 +688,42 @@ fn ota_write_chunk(slot: AppPartitionSubType, offset: usize, bytes: &[u8]) -> bo
     .is_some()
 }
 
-fn ota_erase_partition(slot: AppPartitionSubType, capacity: usize) -> bool {
-    with_store(|store| {
+fn ota_erase_partition(slot: AppPartitionSubType, erase_len: usize) -> Result<(), &'static str> {
+    with_store(|store| -> Result<(), &'static str> {
         let mut partition_table = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
-        let pt = partitions::read_partition_table(store.flash_mut(), &mut partition_table).ok()?;
-        let partition = pt.find_partition(PartitionType::App(slot)).ok()??;
-        let mut region = partition.as_embedded_storage(store.flash_mut());
-        NorFlash::erase(&mut region, 0, capacity as u32).ok()?;
-        Some(())
+        let pt = partitions::read_partition_table(store.flash_mut(), &mut partition_table)
+            .map_err(|_| "partition_table")?;
+        let partition = pt
+            .find_partition(PartitionType::App(slot))
+            .map_err(|_| "find_partition")?
+            .ok_or("missing_partition")?;
+        let start = partition.offset();
+        let erase_cap = partition.len() as usize;
+        let erase_len = erase_len.min(erase_cap);
+        erase_flash_range(store.flash_mut(), start, erase_len).map_err(|_| "erase")?;
+        Ok(())
     })
-    .flatten()
-    .is_some()
+    .ok_or("store")?
+}
+
+fn erase_flash_range<F: NorFlash>(
+    flash: &mut F,
+    start: u32,
+    erase_len: usize,
+) -> Result<(), F::Error> {
+    let erase_size = F::ERASE_SIZE.max(1);
+    let end = erase_len
+        .div_ceil(erase_size)
+        .saturating_mul(erase_size)
+        .min(flash.capacity().saturating_sub(start as usize));
+    let mut from = start as usize;
+    let end = from + end;
+    while from < end {
+        let to = (from + erase_size).min(end);
+        NorFlash::erase(flash, from as u32, to as u32)?;
+        from = to;
+    }
+    Ok(())
 }
 
 fn ota_activate(slot: AppPartitionSubType) -> bool {
@@ -702,12 +811,18 @@ async fn handle_ota_upload(
 
     // OTA writes are not guaranteed to flip stale bits back to 1, so
     // erase the target slot before streaming the new image into it.
-    if !ota_erase_partition(target_slot, capacity) {
+    if let Err(reason) = ota_erase_partition(target_slot, content_length) {
+        let mut json = heapless::String::<192>::new();
+        let _ = write!(
+            &mut json,
+            "{{\"ok\":false,\"error\":\"flash erase failed\",\"reason\":\"{}\"}}",
+            reason
+        );
         write_response(
             socket,
             500,
             "application/json",
-            "{\"ok\":false,\"error\":\"flash erase failed\"}",
+            json.as_str(),
         )
         .await;
         return;
@@ -843,6 +958,9 @@ fn apply_config_body(body: &str, cfg: &mut LampConfig) {
     if let Some(v) = extract_json_num(body, "timingScale") {
         cfg.effect.timing_scale = v;
     }
+    if let Some(curve) = extract_json_curve(body) {
+        cfg.effect.curve = curve;
+    }
     cfg.effect.sanitize();
 }
 
@@ -871,24 +989,38 @@ fn extract_json_num(body: &str, key: &str) -> Option<f32> {
     rest[..end].parse().ok()
 }
 
-async fn respond_config_saved(socket: &mut embassy_net::tcp::TcpSocket<'_>, cfg: LampConfig) {
-    let mut json = heapless::String::<256>::new();
-    let _ =
-        write!(
-        &mut json,
-        "{{\"ok\":true,\"persisted\":true,\"hostname\":\"{}\",\"ssid\":\"{}\",\"mode\":\"{}\"}}",
-        cfg.hostname_str(), cfg.ssid_str(), cfg.effect.mode.name()
-    );
-    respond(socket, "application/json", json.as_str()).await;
+fn extract_json_curve(
+    body: &str,
+) -> Option<[flickering_led_driver::config::CurvePoint; flickering_led_driver::config::CURVE_POINT_COUNT]>
+{
+    let start = body.find("\"curve\":[")? + "\"curve\":[".len();
+    let mut rest = &body[start..];
+    let mut curve = [flickering_led_driver::config::CurvePoint::new(0.0, 0.0);
+        flickering_led_driver::config::CURVE_POINT_COUNT];
+    let last = flickering_led_driver::config::CURVE_POINT_COUNT - 1;
+    for i in 0..flickering_led_driver::config::CURVE_POINT_COUNT {
+        rest = rest.strip_prefix("{\"t\":")?;
+        let t_end = rest.find(",\"v\":")?;
+        curve[i].t = rest[..t_end].parse().ok()?;
+        rest = &rest[t_end + 5..];
+        let v_end = rest.find('}')?;
+        curve[i].v = rest[..v_end].parse().ok()?;
+        rest = &rest[v_end + 1..];
+        if i != last {
+            rest = rest.strip_prefix(',')?;
+        }
+    }
+    Some(curve)
 }
 
 async fn respond_mode(socket: &mut embassy_net::tcp::TcpSocket<'_>, mode: Option<Mode>) {
     match mode {
         Some(mode) => {
-            REQUESTED_MODE.store(mode as u8, Ordering::Relaxed);
-            let mut json = heapless::String::<192>::new();
-            let _ = write!(&mut json, "{{\"ok\":true,\"mode\":\"{}\"}}", mode.name());
-            respond(socket, "application/json", json.as_str()).await;
+            let mut cfg = get_current_config();
+            cfg.effect.mode = mode;
+            cfg.effect.params = flickering_led_driver::mode::ModeParams::for_mode(mode);
+            stage_config(cfg);
+            respond_config_snapshot(socket, cfg, false, true, None).await;
         }
         None => {
             write_response(
@@ -900,6 +1032,17 @@ async fn respond_mode(socket: &mut embassy_net::tcp::TcpSocket<'_>, mode: Option
             .await
         }
     }
+}
+
+async fn respond_config_snapshot(
+    socket: &mut embassy_net::tcp::TcpSocket<'_>,
+    current: LampConfig,
+    persisted: bool,
+    ok: bool,
+    error: Option<&str>,
+) {
+    let json = build_config_json(current, get_saved_config(), ok, Some(persisted), error);
+    respond(socket, "application/json", json.as_str()).await;
 }
 
 fn parse_mode(text: &str) -> Option<Mode> {
