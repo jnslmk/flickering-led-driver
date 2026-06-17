@@ -14,10 +14,11 @@ pub enum Mode {
     Fireplace = 2,
     Crystal = 3,
     Steady = 4,
+    CurveEditor = 5,
 }
 
 impl Mode {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -26,6 +27,7 @@ impl Mode {
             2 => Some(Self::Fireplace),
             3 => Some(Self::Crystal),
             4 => Some(Self::Steady),
+            5 => Some(Self::CurveEditor),
             _ => None,
         }
     }
@@ -42,6 +44,7 @@ impl Mode {
             Self::Fireplace => "Fireplace",
             Self::Crystal => "Crystal",
             Self::Steady => "Steady",
+            Self::CurveEditor => "Curve Editor",
         }
     }
 }
@@ -53,7 +56,7 @@ impl fmt::Display for Mode {
 }
 
 /// Per-mode parameters. All amplitudes are normalised to `0..1`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ModeParams {
     pub min_brightness: f32,
     pub max_brightness: f32,
@@ -150,6 +153,40 @@ impl ModeParams {
                 flare_amplitude: 0.0,
                 dip_depth: 0.0,
             },
+            Mode::CurveEditor => Self {
+                // Web-editable pink filament pulse. The default shape is
+                // mild; the curve editor supplies the larger envelope.
+                min_brightness: 0.18,
+                max_brightness: 1.00,
+                slow_period_s: 3.2,
+                med_period_s: 0.22,
+                fast_period_s: 0.035,
+                slow_amount: 0.16,
+                med_amount: 0.10,
+                fast_amount: 0.02,
+                flare_per_s: 0.05,
+                dip_per_s: 0.08,
+                flare_amplitude: 0.12,
+                dip_depth: 0.08,
+            },
         }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.min_brightness = self.min_brightness.clamp(0.0, 1.0);
+        self.max_brightness = self.max_brightness.clamp(0.0, 1.0);
+        if self.max_brightness < self.min_brightness {
+            core::mem::swap(&mut self.min_brightness, &mut self.max_brightness);
+        }
+        self.slow_period_s = self.slow_period_s.clamp(0.05, 60.0);
+        self.med_period_s = self.med_period_s.clamp(0.02, 10.0);
+        self.fast_period_s = self.fast_period_s.clamp(0.005, 2.0);
+        self.slow_amount = self.slow_amount.clamp(0.0, 1.0);
+        self.med_amount = self.med_amount.clamp(0.0, 1.0);
+        self.fast_amount = self.fast_amount.clamp(0.0, 1.0);
+        self.flare_per_s = self.flare_per_s.clamp(0.0, 10.0);
+        self.dip_per_s = self.dip_per_s.clamp(0.0, 10.0);
+        self.flare_amplitude = self.flare_amplitude.clamp(0.0, 1.0);
+        self.dip_depth = self.dip_depth.clamp(0.0, 1.0);
     }
 }

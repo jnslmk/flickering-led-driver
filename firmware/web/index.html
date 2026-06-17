@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Filament lamp control</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="shell">
+    <section class="hero">
+      <div><p class="eyebrow">ESP32-C3 filament lamp</p><h1>Pink flicker lab</h1></div>
+      <div class="heroPreviews">
+        <canvas id="preview" width="520" height="180" aria-label="Pink LED filament preview"></canvas>
+        <canvas id="realEffect" width="520" height="180" aria-label="Real one-channel LED effect preview"></canvas>
+      </div>
+    </section>
+    <form id="configForm" class="grid">
+      <section class="card"><h2>Lamp</h2>
+        <label>Hostname <input id="hostname" name="hostname" maxlength="32" value="filament-lamp" /></label>
+        <label>Effect <select id="mode" name="mode"><option>Candle</option><option>Oil Lamp</option><option>Fireplace</option><option>Magical Crystal</option><option>Steady</option><option selected>Curve Editor</option></select></label>
+        <label>Sync role <select id="syncRole"><option>Standalone</option><option>Main</option><option>Follower</option></select></label>
+      </section>
+      <section class="card"><h2>Effect parameters</h2>
+        <label>Speed <input type="range" id="speed" min="0.05" max="5" value="1" step="0.01"><output></output></label>
+        <label>Amplitude <input type="range" id="amplitude" min="0" max="2" value="1" step="0.01"><output></output></label>
+        <label>Min <input type="range" id="min" min="0" max="1" value="0.18" step="0.01"><output></output></label>
+        <label>Max <input type="range" id="max" min="0" max="1" value="1" step="0.01"><output></output></label>
+        <label>Timing scale <input type="range" id="timing" min="0.1" max="10" value="1" step="0.1"><output></output></label>
+      </section>
+      <section class="card wide"><h2>Dim curve editor</h2>
+        <div class="presets"><button type="button" data-preset="warm">Warm breath</button><button type="button" data-preset="heart">Slow heartbeat</button><button type="button" data-preset="casino">Casino neon</button></div>
+        <canvas id="curve" width="720" height="240" aria-label="Editable dim curve"></canvas>
+        <p class="hint">Drag curve points here. The top-right “Real LED effect” preview shows the actual one-channel filament brightness.</p>
+      </section>
+      <section class="card wide"><h2>WiFi flash defaults</h2>
+        <label>SSID <input id="ssid" maxlength="32" value="casino" /></label>
+        <label>Password <input id="password" maxlength="32" value="casino0805" /></label>
+        <p class="hint">These values are baked during flash with LAMP_WIFI_SSID/PASSWORD; after WiFi is live, save changes through the API.</p>
+      </section>
+      <div class="actions"><button type="submit">Save to lamp</button><button type="button" id="exportJson">Export JSON</button></div>
+    </form>
+    <pre id="status">Not connected yet.</pre>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

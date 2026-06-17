@@ -26,6 +26,7 @@
 //! The combined signal is mapped through `min_brightness ..=
 //! max_brightness`, then gamma corrected by the caller.
 
+use crate::config::{CurvePoint, EffectConfig, CURVE_POINT_COUNT};
 use crate::mode::{Mode, ModeParams};
 
 /// xorshift32 PRNG state. We don't need cryptographic randomness, just
@@ -143,6 +144,11 @@ impl Event {
 
 pub struct Flicker {
     mode: Mode,
+    params: ModeParams,
+    speed: f32,
+    amplitude: f32,
+    timing_scale: f32,
+    curve: [CurvePoint; CURVE_POINT_COUNT],
     rng: Rng,
     phase_slow: f32,
     phase_med: f32,
@@ -160,6 +166,11 @@ impl Flicker {
     pub fn new(mode: Mode, seed: u32) -> Self {
         let mut s = Self {
             mode,
+            params: ModeParams::for_mode(mode),
+            speed: 1.0,
+            amplitude: 1.0,
+            timing_scale: 1.0,
+            curve: EffectConfig::preset(mode).curve,
             rng: Rng::new(seed),
             phase_slow: 0.0,
             phase_med: 0.0,
@@ -177,6 +188,11 @@ impl Flicker {
     pub fn set_mode(&mut self, mode: Mode) {
         if self.mode != mode {
             self.mode = mode;
+            self.params = ModeParams::for_mode(mode);
+            self.speed = 1.0;
+            self.amplitude = 1.0;
+            self.timing_scale = 1.0;
+            self.curve = EffectConfig::preset(mode).curve;
             self.reseed_medians();
         }
     }
@@ -185,8 +201,22 @@ impl Flicker {
         self.mode
     }
 
+    pub fn set_effect_config(&mut self, mut config: EffectConfig) {
+        config.sanitize();
+        let mode_changed = self.mode != config.mode;
+        self.mode = config.mode;
+        self.params = config.params;
+        self.speed = config.speed;
+        self.amplitude = config.amplitude;
+        self.timing_scale = config.timing_scale;
+        self.curve = config.curve;
+        if mode_changed {
+            self.reseed_medians();
+        }
+    }
+
     fn params(&self) -> ModeParams {
-        ModeParams::for_mode(self.mode)
+        self.params
     }
 
     fn reseed_medians(&mut self) {
@@ -205,30 +235,32 @@ impl Flicker {
     /// corrected; the caller applies that.
     pub fn tick(&mut self, dt: f32) -> f32 {
         let p = self.params();
+        let dt = dt * self.speed;
+        let timing_scale = self.timing_scale.max(0.001);
 
         // Advance the slow and medium oscillators.
-        self.phase_slow += core::f32::consts::TAU * dt / p.slow_period_s;
-        self.phase_med += core::f32::consts::TAU * dt / p.med_period_s;
+        self.phase_slow += core::f32::consts::TAU * dt / (p.slow_period_s * timing_scale);
+        self.phase_med += core::f32::consts::TAU * dt / (p.med_period_s * timing_scale);
 
         // Rare events are independent of the slow oscillator. The fast
         // band is sampled as noise per tick instead of being a
         // sustained sinusoid; this is the cheapest way to get good
         // micro-jitter.
         if matches!(self.event, Event::None) {
-            let flare_p = (p.flare_per_s * dt).clamp(0.0, 1.0);
-            let dip_p = (p.dip_per_s * dt).clamp(0.0, 1.0);
+            let flare_p = (p.flare_per_s * dt / timing_scale).clamp(0.0, 1.0);
+            let dip_p = (p.dip_per_s * dt / timing_scale).clamp(0.0, 1.0);
             if self.rng.chance(flare_p) {
                 self.event = Event::Flare {
-                    attack_s: 0.05 + self.rng.next_f32() * 0.10,
-                    release_s: 0.30 + self.rng.next_f32() * 0.80,
-                    amp: p.flare_amplitude * (0.6 + self.rng.next_f32() * 0.8),
+                    attack_s: (0.05 + self.rng.next_f32() * 0.10) * timing_scale,
+                    release_s: (0.30 + self.rng.next_f32() * 0.80) * timing_scale,
+                    amp: p.flare_amplitude * self.amplitude * (0.6 + self.rng.next_f32() * 0.8),
                     elapsed: 0.0,
                 };
             } else if self.rng.chance(dip_p) {
                 self.event = Event::Dip {
-                    attack_s: 0.04 + self.rng.next_f32() * 0.10,
-                    release_s: 0.30 + self.rng.next_f32() * 0.80,
-                    depth: p.dip_depth * (0.6 + self.rng.next_f32() * 0.8),
+                    attack_s: (0.04 + self.rng.next_f32() * 0.10) * timing_scale,
+                    release_s: (0.30 + self.rng.next_f32() * 0.80) * timing_scale,
+                    depth: p.dip_depth * self.amplitude * (0.6 + self.rng.next_f32() * 0.8),
                     elapsed: 0.0,
                 };
             }
@@ -244,6 +276,15 @@ impl Flicker {
             return (p.min_brightness + p.max_brightness) * 0.5;
         }
 
+        if matches!(self.mode, Mode::CurveEditor) {
+            let phase = (self.phase_slow / core::f32::consts::TAU) % 1.0;
+            let envelope = sample_curve(&self.curve, phase);
+            let sparkle = self.rng.next_signed() * p.fast_amount * self.amplitude;
+            let v = (envelope + event_delta + sparkle).clamp(0.0, 1.0);
+            let out = p.min_brightness + (p.max_brightness - p.min_brightness) * v;
+            return out.clamp(0.0, 1.0);
+        }
+
         // Slow band: half-wave sine biased to 0..1.
         let slow = 0.5 + 0.5 * libm_sinf(self.phase_slow);
 
@@ -254,23 +295,22 @@ impl Flicker {
         // `med_offset_*` term (already in radians) shifts each
         // partial's phase so the three signals never line up.
         let m1 = libm_sinf(self.phase_med);
-        let m2 = libm_sinf(
-            self.med_offset_2 + self.phase_med * (p.med_period_s / self.med_period_2),
-        );
-        let m3 = libm_sinf(
-            self.med_offset_3 + self.phase_med * (p.med_period_s / self.med_period_3),
-        );
+        let m2 =
+            libm_sinf(self.med_offset_2 + self.phase_med * (p.med_period_s / self.med_period_2));
+        let m3 =
+            libm_sinf(self.med_offset_3 + self.phase_med * (p.med_period_s / self.med_period_3));
         let med = m1 + 0.3 * m2 + 0.15 * m3;
 
         // Fast band: PRNG noise. Advance the phase counter so the
         // period can be re-tuned without jumping; even if unused, it's
         // tiny.
-        self.phase_fast += core::f32::consts::TAU * dt / p.fast_period_s;
+        self.phase_fast += core::f32::consts::TAU * dt / (p.fast_period_s * timing_scale);
         let fast = self.rng.next_signed();
 
         // Sum, normalised so the sum of amplitudes is roughly bounded
         // by [-1, 1] then offset to [0, 1].
-        let sum = p.slow_amount * slow + p.med_amount * med + p.fast_amount * fast;
+        let sum =
+            self.amplitude * (p.slow_amount * slow + p.med_amount * med + p.fast_amount * fast);
         let centred = (sum + 0.0).clamp(-1.0, 1.0);
         let mut v = 0.5 + 0.5 * centred + event_delta;
         v = v.clamp(0.0, 1.0);
@@ -295,4 +335,21 @@ fn libm_sinf(x: f32) -> f32 {
 #[inline(always)]
 fn libm_cosf(x: f32) -> f32 {
     libm::cosf(x)
+}
+
+fn sample_curve(points: &[CurvePoint; CURVE_POINT_COUNT], x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let mut i = 1;
+    while i < CURVE_POINT_COUNT {
+        let a = points[i - 1];
+        let b = points[i];
+        if x <= b.t {
+            let span = (b.t - a.t).max(0.0001);
+            let u = ((x - a.t) / span).clamp(0.0, 1.0);
+            let smooth = u * u * (3.0 - 2.0 * u);
+            return a.v + (b.v - a.v) * smooth;
+        }
+        i += 1;
+    }
+    points[CURVE_POINT_COUNT - 1].v
 }

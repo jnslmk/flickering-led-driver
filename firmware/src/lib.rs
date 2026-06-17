@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(feature = "host"), no_std)]
 
+pub mod config;
 pub mod dim;
 pub mod flicker;
 pub mod gamma;

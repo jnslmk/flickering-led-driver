@@ -22,80 +22,107 @@
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+use core::cell::RefCell;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use embassy_executor::Spawner;
+use embassy_net::{DhcpConfig, Runner, Stack, StackResources};
+use embassy_time::{Duration as EmbassyDuration, Timer};
+use embedded_io_async::Write as _;
+use esp_alloc as _;
 use esp_hal::{
     clock::CpuClock,
     gpio::{Input, InputConfig, Output, OutputConfig},
+    interrupt::software::SoftwareInterruptControl,
     ledc::{
         channel::{self, ChannelIFace, Number as ChannelNumber},
         timer::{self, config::Duty, LSClockSource, Number as TimerNumber, TimerIFace},
-        Ledc, LowSpeed, LSGlobalClkSource,
+        LSGlobalClkSource, Ledc, LowSpeed,
     },
-    main,
+    ram,
     rng::Rng,
     time::{Duration, Instant, Rate},
+    timer::timg::TimerGroup,
+};
+use esp_radio::wifi::{
+    new as wifi_new, sta::StationConfig, Config as WifiConfig, ControllerConfig, Interface,
+    WifiController,
 };
 use log::{info, warn};
+use static_cell::StaticCell;
 
 mod button;
 mod storage;
 
 use crate::button::{Button, Press};
 use crate::storage::Store;
+use critical_section::Mutex;
+use flickering_led_driver::config::{copy_ascii, LampConfig, SyncRole};
 use flickering_led_driver::dim::DimAnimator;
 use flickering_led_driver::flicker::Flicker;
 use flickering_led_driver::gamma::{gamma, DimCurve};
 use flickering_led_driver::mode::Mode;
-/// GPIO8: PWM output. Wire this to the LED driver's DIM input.
-/// GPIO9: button input. Wire a momentary switch to GND; the internal
-/// pull-up is enabled. (On most ESP32-C3 dev boards GPIO9 is the BOOT
-/// button, so you can use that directly.)
+
 const PIN_LED_PWM: u8 = 8;
 const PIN_BUTTON: u8 = 9;
-// `peripherals::Peripherals` exposes its GPIO banks as typed
-// singletons (`peripherals.GPIO8`, `peripherals.GPIO9`), so the
-// numeric values of these consts have to match the field accesses
-// further down. The compile-time asserts below catch a drift
-// between the const and the `peripherals.GPIO*` call.
 const _: () = assert!(PIN_LED_PWM == 8);
 const _: () = assert!(PIN_BUTTON == 9);
 
-/// Number of "dim steps" the long-press cycles through. Each entry is
-/// a PWM-dim value in 0..=255. Index 0 is the dimmest, the last is
-/// full brightness. Long press advances the index; a release keeps
-/// the value.
 const DIM_STEPS: [u8; 6] = [30, 60, 110, 160, 210, 255];
-
-/// Duration of the dim ramp triggered by a long press. Generous
-/// because the long press itself is what the user feels.
 const DIM_RAMP_S: f32 = 0.6;
-
-/// PWM frequency in Hz. 24 kHz is well above the filament's thermal
-/// time constant and well below the GPIO's max slew.
 const PWM_FREQUENCY_HZ: u32 = 24_000;
+const NO_MODE_REQUEST: u8 = 0xFF;
 
-// ---- Entry --------------------------------------------------------
+static REQUESTED_MODE: AtomicU8 = AtomicU8::new(NO_MODE_REQUEST);
+static CURRENT_MODE: AtomicU8 = AtomicU8::new(Mode::Candle as u8);
+static CURRENT_CONFIG: Mutex<RefCell<Option<LampConfig>>> = Mutex::new(RefCell::new(None));
+static PENDING_CONFIG: Mutex<RefCell<Option<LampConfig>>> = Mutex::new(RefCell::new(None));
 
-#[main]
-fn main() -> ! {
+#[no_mangle]
+static mut mesh_sta_auth_expire_time: u32 = 0;
+
+#[no_mangle]
+static mut g_espnow_user_oui: [u8; 3] = [0x18, 0xfe, 0x34];
+
+#[no_mangle]
+extern "C" fn misc_nvs_init() -> i32 {
+    0
+}
+
+#[no_mangle]
+extern "C" fn misc_nvs_deinit() {}
+
+macro_rules! mk_static {
+    ($t:ty, $val:expr) => {{
+        static CELL: StaticCell<$t> = StaticCell::new();
+        CELL.uninit().write($val)
+    }};
+}
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    // Default to Info logging; users can override with `ESP_LOG=...`.
     esp_println::logger::init_logger(log::LevelFilter::Info);
+    esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 36 * 1024);
 
-    // Seed the flicker PRNG from hardware RNG so different chips
-    // start with different flicker patterns.
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
+
     let rng = Rng::new();
     let seed: u32 = rng.random();
+
     let led_pin = Output::new(
         peripherals.GPIO8,
         esp_hal::gpio::Level::Low,
         OutputConfig::default(),
     );
-
     let mut ledc = Ledc::new(peripherals.LEDC);
     ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
-
     let mut lstimer0 = ledc.timer::<LowSpeed>(TimerNumber::Timer0);
     lstimer0
         .configure(timer::config::Config {
@@ -104,7 +131,6 @@ fn main() -> ! {
             frequency: Rate::from_hz(PWM_FREQUENCY_HZ),
         })
         .expect("LEDC timer config");
-
     let mut channel0 = ledc.channel(ChannelNumber::Channel0, led_pin);
     channel0
         .configure(channel::config::Config {
@@ -114,34 +140,29 @@ fn main() -> ! {
         })
         .expect("LEDC channel config");
 
-    // Button input on GPIO9.
     let button_pin = Input::new(
         peripherals.GPIO9,
         InputConfig::default().with_pull(esp_hal::gpio::Pull::Up),
     );
     let mut button = Button::new(button_pin);
 
-    // Load persisted state, if any.
     let mut store = Store::new(peripherals.FLASH);
-    let (initial_mode, initial_dim_q) = store.load().unwrap_or((Mode::default(), 200));
+    let (mut lamp_config, initial_dim_q) = store
+        .load_config()
+        .unwrap_or_else(|| (LampConfig::default(), 200));
+    let initial_mode = lamp_config.effect.mode;
+    CURRENT_MODE.store(initial_mode as u8, Ordering::Relaxed);
+    set_current_config(lamp_config);
     let initial_dim = initial_dim_q as f32 / 255.0;
-
     let mut flicker = Flicker::new(initial_mode, seed);
+    flicker.set_effect_config(lamp_config.effect);
     let mut dim = DimAnimator::new(initial_dim, DimCurve::EaseInOut);
-    // Restore mode: ramp from current to saved over DIM_RAMP_S so the
-    // lamp doesn't strobe on power-on.
     dim.set_target(initial_dim, DIM_RAMP_S);
-
     let mut dim_step_idx = DIM_STEPS
         .iter()
         .position(|&q| q == initial_dim_q)
         .unwrap_or(2);
 
-    // Pin map: tell the user what's wired to what, so they can sanity
-    // check before powering the LED rail. The numbers are the values
-    // the firmware was actually compiled against — if you change
-    // PIN_LED_PWM / PIN_BUTTON at the top of this file, the boot log
-    // stays accurate.
     info!(
         "pins: LED_PWM=GPIO{} -> driver DIM, BUTTON=GPIO{} -> GND (active-low, internal pull-up)",
         PIN_LED_PWM, PIN_BUTTON
@@ -153,12 +174,63 @@ fn main() -> ! {
         dim_step_idx,
         seed
     );
-    // Main loop. We use the cycle-counter-based `Instant` from esp-hal
-    // to measure dt without any blocking delay.
+    info!(
+        "wifi defaults: ssid={} hostname={} role={:?}",
+        lamp_config.ssid_str(),
+        lamp_config.hostname_str(),
+        lamp_config.sync_role
+    );
+
+    let station_config = WifiConfig::Station(
+        StationConfig::default()
+            .with_ssid(lamp_config.ssid_str())
+            .with_password(lamp_config.password_str().into()),
+    );
+    // Workaround for an esp-radio 0.18 bug where the 4-way WPA2
+    // handshake times out (AuthenticationExpired) on some boards.
+    // Re-asserting the max tx power with a non-default value (30,
+    // matching the bitaxe fix from espressif/arduino-esp32#2144)
+    // restores connectivity. See esp-rs/esp-hal#5631.
+    let (mut controller, interfaces) = wifi_new(
+        peripherals.WIFI,
+        ControllerConfig::default().with_initial_config(station_config),
+    )
+    .expect("wifi controller");
+    controller
+        .set_max_tx_power(30)
+        .expect("set_max_tx_power(30)");
+    let wifi_interface = interfaces.station;
+
+    let mut dhcp = DhcpConfig::default();
+    let mut hostname = heapless::String::new();
+    let _ = write!(&mut hostname, "{}", lamp_config.hostname_str());
+    dhcp.hostname = Some(hostname);
+    let net_config = embassy_net::Config::dhcpv4(dhcp);
+    let net_seed = (rng.random() as u64) << 32 | rng.random() as u64;
+    let (stack, runner) = embassy_net::new(
+        wifi_interface,
+        net_config,
+        mk_static!(StackResources<4>, StackResources::<4>::new()),
+        net_seed,
+    );
+
+    spawner.spawn(connection(controller).unwrap());
+    spawner.spawn(net_task(runner).unwrap());
+    spawner.spawn(web_task(stack).unwrap());
+    spawner.spawn(web_task(stack).unwrap());
+    spawner.spawn(web_task(stack).unwrap());
+    info!("wifi: connecting to ssid={} ...", lamp_config.ssid_str());
+    stack.wait_config_up().await;
+    if let Some(config) = stack.config_v4() {
+        info!(
+            "wifi: got ip={} hostname={} http=http://{}/",
+            config.address,
+            lamp_config.hostname_str(),
+            config.address.address()
+        );
+    }
+
     let mut last = Instant::now();
-    // Heartbeat uses microsecond accumulation, since per-tick dt is
-    // usually a few microseconds and `Duration::as_millis()` would
-    // round it to zero on every iteration.
     let mut heartbeat_us: u64 = 0;
     let mut button_us: u64 = 0;
 
@@ -168,8 +240,37 @@ fn main() -> ! {
         last = now;
         let dt_s = dt.as_micros() as f32 / 1_000_000.0;
 
-        // 1) Drive the button debouncer. Forward its classification to
-        //    mode / dim state.
+        let requested = REQUESTED_MODE.load(Ordering::Relaxed);
+        if requested != NO_MODE_REQUEST {
+            REQUESTED_MODE.store(NO_MODE_REQUEST, Ordering::Relaxed);
+        }
+        if let Some(mut cfg) = take_pending_config() {
+            cfg.effect.sanitize();
+            lamp_config = cfg;
+            flicker.set_effect_config(lamp_config.effect);
+            CURRENT_MODE.store(lamp_config.effect.mode as u8, Ordering::Relaxed);
+            set_current_config(lamp_config);
+            info!(
+                "config -> mode={} hostname={} ssid={} (REST)",
+                lamp_config.effect.mode,
+                lamp_config.hostname_str(),
+                lamp_config.ssid_str()
+            );
+            if !store.save_config(&lamp_config, (dim.current() * 255.0) as u8) {
+                warn!("store.save_config failed");
+            }
+        } else if let Some(next) = Mode::from_u8(requested) {
+            lamp_config.effect.mode = next;
+            lamp_config.effect.params = flickering_led_driver::mode::ModeParams::for_mode(next);
+            flicker.set_effect_config(lamp_config.effect);
+            CURRENT_MODE.store(next as u8, Ordering::Relaxed);
+            set_current_config(lamp_config);
+            info!("mode -> {} (REST)", next);
+            if !store.save_config(&lamp_config, (dim.current() * 255.0) as u8) {
+                warn!("store.save_config failed");
+            }
+        }
+
         button_us += dt.as_micros() as u64;
         let dt_ms = (button_us / 1_000) as u32;
         button_us %= 1_000;
@@ -178,9 +279,14 @@ fn main() -> ! {
                 match press {
                     Press::Short => {
                         let next = flicker.mode().next();
-                        flicker.set_mode(next);
+                        lamp_config.effect.mode = next;
+                        lamp_config.effect.params =
+                            flickering_led_driver::mode::ModeParams::for_mode(next);
+                        flicker.set_effect_config(lamp_config.effect);
+                        CURRENT_MODE.store(next as u8, Ordering::Relaxed);
+                        set_current_config(lamp_config);
                         info!("mode -> {}", next);
-                        if !store.save(next, (dim.current() * 255.0) as u8) {
+                        if !store.save_config(&lamp_config, (dim.current() * 255.0) as u8) {
                             warn!("store.save failed");
                         }
                     }
@@ -189,51 +295,35 @@ fn main() -> ! {
                         let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
                         dim.set_target(target, DIM_RAMP_S);
                         info!("dim -> {} (step {})", target, dim_step_idx);
-                        if !store.save(flicker.mode(), (target * 255.0) as u8) {
+                        if !store.save_config(&lamp_config, (target * 255.0) as u8) {
                             warn!("store.save failed");
                         }
                     }
                     Press::DoubleShort => {
-                        // Reset to defaults: candle mode, mid brightness.
-                        flicker.set_mode(Mode::default());
+                        lamp_config.effect =
+                            flickering_led_driver::config::EffectConfig::preset(Mode::default());
+                        flicker.set_effect_config(lamp_config.effect);
+                        CURRENT_MODE.store(Mode::default() as u8, Ordering::Relaxed);
+                        set_current_config(lamp_config);
                         dim_step_idx = 2;
                         let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
                         dim.set_target(target, DIM_RAMP_S);
                         info!("reset to defaults");
-                        let _ = store.save(Mode::default(), DIM_STEPS[dim_step_idx]);
+                        let _ = store.save_config(&lamp_config, DIM_STEPS[dim_step_idx]);
                     }
                 }
             }
         }
 
-        // 2) Step the flicker engine. It produces a linear brightness
-        //    in [0, 1].
         let linear = flicker.tick(dt_s);
-
-        // 3) Apply the dim animator. `dim` is a multiplier in
-        //    [0, 1]; the curve is applied in the animator itself.
         let dim_factor = dim.current();
-
-        // 4) Combine, gamma correct, and clamp.
         let combined = (linear * dim_factor).clamp(0.0, 1.0);
         let corrected = gamma(combined);
-
-        // 5) Write the duty cycle. The LEDC API takes 0..100 percent
-        //    (u8), so we scale the 0..1 float to that. We use a
-        //    truncating cast plus a 0.5 bias for round-half-up
-        //    behaviour, since `f32::round` is not in scope on this
-        //    no_std target.
         let duty_pct = ((corrected * 100.0) + 0.5) as i32;
         let duty_pct = duty_pct.clamp(0, 100) as u8;
         let _ = channel0.set_duty(duty_pct);
-
-        // 6) Step the dim animator forward.
         dim.tick(dt_s);
 
-        // 7) Periodic heartbeat: every ~5 s of wall time, log the
-        //    current state so the user can read mode / brightness off
-        //    the USB serial. Accumulating in microseconds avoids the
-        //    rounding-to-zero problem when per-tick dt is sub-ms.
         heartbeat_us = heartbeat_us.saturating_add(dt.as_micros());
         if heartbeat_us >= 5_000_000 {
             heartbeat_us = 0;
@@ -246,7 +336,279 @@ fn main() -> ! {
                 duty_pct
             );
         }
+
+        Timer::after(EmbassyDuration::from_millis(1)).await;
     }
+}
+
+#[embassy_executor::task]
+async fn connection(mut controller: WifiController<'static>) {
+    loop {
+        match controller.connect_async().await {
+            Ok(info) => {
+                info!("wifi: connected to {:?}", info);
+                let info = controller.wait_for_disconnect_async().await.ok();
+                warn!("wifi: disconnected: {:?}", info);
+            }
+            Err(e) => warn!("wifi: connect failed: {e:?}"),
+        }
+        Timer::after(EmbassyDuration::from_secs(5)).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn net_task(mut runner: Runner<'static, Interface<'static>>) {
+    runner.run().await
+}
+
+#[embassy_executor::task(pool_size = 3)]
+async fn web_task(stack: Stack<'static>) {
+    stack.wait_config_up().await;
+    info!("http: listening on port 80");
+    let mut rx = [0u8; 2048];
+    let mut tx = [0u8; 4096];
+    let mut request = [0u8; 2048];
+    loop {
+        let mut socket = embassy_net::tcp::TcpSocket::new(stack, &mut rx, &mut tx);
+        socket.set_timeout(Some(EmbassyDuration::from_secs(8)));
+        if socket.accept(80).await.is_err() {
+            socket.abort();
+            continue;
+        }
+        let n = socket.read(&mut request).await.unwrap_or(0);
+        let req = core::str::from_utf8(&request[..n]).unwrap_or("");
+        handle_http(req, &mut socket).await;
+        Timer::after(EmbassyDuration::from_millis(100)).await;
+        socket.close();
+        Timer::after(EmbassyDuration::from_millis(200)).await;
+        socket.abort();
+    }
+}
+
+async fn handle_http(req: &str, socket: &mut embassy_net::tcp::TcpSocket<'_>) {
+    let first = req.lines().next().unwrap_or("");
+    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    if first.starts_with("GET / ") || first.starts_with("GET /index.html ") {
+        respond(
+            socket,
+            "text/html; charset=utf-8",
+            include_str!("../web/index.html"),
+        )
+        .await;
+    } else if first.starts_with("GET /style.css ") {
+        respond(
+            socket,
+            "text/css; charset=utf-8",
+            include_str!("../web/style.css"),
+        )
+        .await;
+    } else if first.starts_with("GET /app.js ") {
+        respond(
+            socket,
+            "application/javascript; charset=utf-8",
+            include_str!("../web/app.js"),
+        )
+        .await;
+    } else if first.starts_with("GET /api/config ") {
+        let json = config_json();
+        respond(socket, "application/json", json.as_str()).await;
+    } else if first.starts_with("GET /api/effect") || first.starts_with("POST /api/effect") {
+        let mode = parse_mode(first).or_else(|| parse_mode(body));
+        respond_mode(socket, mode).await;
+    } else if first.starts_with("PUT /api/config") || first.starts_with("POST /api/config") {
+        let mut cfg = get_current_config();
+        apply_config_body(body, &mut cfg);
+        stage_config(cfg);
+        respond_config_saved(socket, cfg).await;
+    } else {
+        write_response(socket, 404, "text/plain; charset=utf-8", "not found").await;
+    }
+}
+
+fn config_json() -> heapless::String<768> {
+    let mut lamp = get_current_config();
+    if let Some(mode) = Mode::from_u8(CURRENT_MODE.load(Ordering::Relaxed)) {
+        lamp.effect.mode = mode;
+    }
+    let mut out = heapless::String::new();
+    let _ = write!(
+        &mut out,
+        "{{\"hostname\":\"{}\",\"ssid\":\"{}\",\"mode\":\"{}\",\"syncRole\":\"{:?}\",\"effect\":{{\"speed\":{},\"amplitude\":{},\"min\":{},\"max\":{},\"timingScale\":{}}},\"api\":{{\"effect\":\"/api/effect?mode=Candle\"}}}}",
+        lamp.hostname_str(), lamp.ssid_str(), lamp.effect.mode.name(), lamp.sync_role,
+        lamp.effect.speed, lamp.effect.amplitude, lamp.effect.params.min_brightness,
+        lamp.effect.params.max_brightness, lamp.effect.timing_scale
+    );
+    out
+}
+
+fn get_current_config() -> LampConfig {
+    critical_section::with(|cs| {
+        CURRENT_CONFIG
+            .borrow_ref(cs)
+            .as_ref()
+            .copied()
+            .unwrap_or_else(LampConfig::default)
+    })
+}
+
+fn set_current_config(cfg: LampConfig) {
+    critical_section::with(|cs| CURRENT_CONFIG.borrow_ref_mut(cs).replace(cfg));
+}
+
+fn stage_config(cfg: LampConfig) {
+    critical_section::with(|cs| PENDING_CONFIG.borrow_ref_mut(cs).replace(cfg));
+}
+
+fn take_pending_config() -> Option<LampConfig> {
+    critical_section::with(|cs| PENDING_CONFIG.borrow_ref_mut(cs).take())
+}
+
+fn apply_config_body(body: &str, cfg: &mut LampConfig) {
+    if let Some(mode) = parse_mode(body) {
+        cfg.effect.mode = mode;
+        cfg.effect.params = flickering_led_driver::mode::ModeParams::for_mode(mode);
+    }
+    if let Some(v) = extract_json_str(body, "hostname") {
+        copy_ascii(v, &mut cfg.hostname);
+    }
+    if let Some(v) = extract_json_str(body, "ssid") {
+        copy_ascii(v, &mut cfg.wifi_ssid);
+    }
+    if let Some(v) = extract_json_str(body, "password") {
+        copy_ascii(v, &mut cfg.wifi_password);
+    }
+    if let Some(v) = extract_json_str(body, "syncRole") {
+        cfg.sync_role = match v {
+            "Main" => SyncRole::Main,
+            "Follower" => SyncRole::Follower,
+            _ => SyncRole::Standalone,
+        };
+    }
+    if let Some(v) = extract_json_num(body, "speed") {
+        cfg.effect.speed = v;
+    }
+    if let Some(v) = extract_json_num(body, "amplitude") {
+        cfg.effect.amplitude = v;
+    }
+    if let Some(v) = extract_json_num(body, "min") {
+        cfg.effect.params.min_brightness = v;
+    }
+    if let Some(v) = extract_json_num(body, "max") {
+        cfg.effect.params.max_brightness = v;
+    }
+    if let Some(v) = extract_json_num(body, "timingScale") {
+        cfg.effect.timing_scale = v;
+    }
+    cfg.effect.sanitize();
+}
+
+fn extract_json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let start_pat = match key {
+        "ssid" => "\"ssid\":\"",
+        "password" => "\"password\":\"",
+        "hostname" => "\"hostname\":\"",
+        "syncRole" => "\"syncRole\":\"",
+        _ => return None,
+    };
+    let start = body.find(start_pat)? + start_pat.len();
+    let rest = &body[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn extract_json_num(body: &str, key: &str) -> Option<f32> {
+    let mut pat = heapless::String::<32>::new();
+    let _ = write!(&mut pat, "\"{}\":", key);
+    let start = body.find(pat.as_str())? + pat.len();
+    let rest = &body[start..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+async fn respond_config_saved(socket: &mut embassy_net::tcp::TcpSocket<'_>, cfg: LampConfig) {
+    let mut json = heapless::String::<256>::new();
+    let _ =
+        write!(
+        &mut json,
+        "{{\"ok\":true,\"persisted\":true,\"hostname\":\"{}\",\"ssid\":\"{}\",\"mode\":\"{}\"}}",
+        cfg.hostname_str(), cfg.ssid_str(), cfg.effect.mode.name()
+    );
+    respond(socket, "application/json", json.as_str()).await;
+}
+
+async fn respond_mode(socket: &mut embassy_net::tcp::TcpSocket<'_>, mode: Option<Mode>) {
+    match mode {
+        Some(mode) => {
+            REQUESTED_MODE.store(mode as u8, Ordering::Relaxed);
+            let mut json = heapless::String::<192>::new();
+            let _ = write!(&mut json, "{{\"ok\":true,\"mode\":\"{}\"}}", mode.name());
+            respond(socket, "application/json", json.as_str()).await;
+        }
+        None => {
+            write_response(
+                socket,
+                400,
+                "application/json",
+                "{\"ok\":false,\"error\":\"unknown mode\"}",
+            )
+            .await
+        }
+    }
+}
+
+fn parse_mode(text: &str) -> Option<Mode> {
+    if text.contains("Curve%20Editor")
+        || text.contains("Curve Editor")
+        || text.contains("CurveEditor")
+    {
+        Some(Mode::CurveEditor)
+    } else if text.contains("Oil%20Lamp") || text.contains("Oil Lamp") || text.contains("OilLamp") {
+        Some(Mode::OilLamp)
+    } else if text.contains("Fireplace") {
+        Some(Mode::Fireplace)
+    } else if text.contains("Magical%20Crystal")
+        || text.contains("Magical Crystal")
+        || text.contains("Crystal")
+    {
+        Some(Mode::Crystal)
+    } else if text.contains("Steady") {
+        Some(Mode::Steady)
+    } else if text.contains("Candle") {
+        Some(Mode::Candle)
+    } else {
+        None
+    }
+}
+
+async fn respond(socket: &mut embassy_net::tcp::TcpSocket<'_>, content_type: &str, body: &str) {
+    write_response(socket, 200, content_type, body).await;
+}
+
+async fn write_response(
+    socket: &mut embassy_net::tcp::TcpSocket<'_>,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "OK",
+    };
+    let mut header = heapless::String::<256>::new();
+    let _ = write!(
+        &mut header,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        status,
+        reason,
+        content_type,
+        body.len()
+    );
+    let _ = socket.write_all(header.as_bytes()).await;
+    let _ = socket.write_all(body.as_bytes()).await;
 }
 
 #[panic_handler]

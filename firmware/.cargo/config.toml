@@ -8,13 +8,14 @@ ar = "riscv32-esp-elf-ar"
 rustflags = [
   # Required to obtain backtraces on RISC-V. Slight perf cost.
   "-C", "force-frame-pointers",
+  "-C", "link-arg=-Wl,--no-relax",
 ]
 # -w missing_docs is a nightly-only rustdoc flag. We apply it only
 # for the device build where the esp toolchain (nightly) accepts it.
 rustdocflags = ["-w", "missing_docs"]
 
 [unstable]
-build-std = ["core", "panic_abort"]
+build-std = ["core", "alloc", "panic_abort"]
 
 [env]
 ESP_HAL_CONFIG_PLACE_SWITCH_TABLES_IN_RAM = "true"

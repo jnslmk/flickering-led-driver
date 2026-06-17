@@ -17,6 +17,14 @@ hal = [
     "dep:esp-bootloader-esp-idf",
     "dep:esp-println",
     "dep:embedded-storage",
+    "dep:esp-alloc",
+    "dep:esp-rtos",
+    "dep:esp-radio",
+    "dep:embassy-executor",
+    "dep:embassy-net",
+    "dep:embassy-time",
+    "dep:static_cell",
+    "dep:embedded-io-async",
 ]
 # `host` puts the lib in std mode so unit tests can run. It does not
 # pull in any extra dependencies — it just lifts the `no_std`
@@ -50,6 +58,22 @@ esp-bootloader-esp-idf = { version = "0.5.0", default-features = false, features
 esp-println = { version = "0.17.0", default-features = false, features = ["esp32c3", "jtag-serial", "log-04"], optional = true }
 log = "0.4"
 embedded-storage = { version = "0.3", optional = true }
+esp-alloc = { version = "0.10.0", optional = true }
+esp-rtos = { version = "0.3.0", default-features = false, features = ["esp32c3", "esp-radio", "embassy", "log-04"], optional = true }
+esp-radio = { version = "0.18.0", default-features = false, features = ["esp32c3", "wifi", "log-04", "unstable"], optional = true }
+embassy-executor = { version = "0.10.0", optional = true }
+embassy-net = { version = "0.9.1", default-features = false, features = ["dhcpv4", "dhcpv4-hostname", "medium-ethernet", "tcp"], optional = true }
+embassy-time = { version = "0.5.1", optional = true }
+static_cell = { version = "2.1.0", optional = true }
+embedded-io-async = { version = "0.7", optional = true }
+heapless = "0.9"
+critical-section = "1.2"
 # `libm` is required for the no_std sin/cos in the engine. Always
 # present so the lib can build under either target.
 libm = "0.2"
+
+[profile.dev.package.esp-radio]
+opt-level = 3
+
+[profile.dev.package.esp-wifi-sys-esp32c3]
+opt-level = 3

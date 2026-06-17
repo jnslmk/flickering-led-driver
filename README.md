@@ -193,3 +193,76 @@ write. The rest of the engine does not have to change.
 - `ldproxy` not needed (we use `riscv32-esp-elf-gcc` directly)
 - Toolchain locations: `~/.rustup/toolchains/esp/`,
   `~/.espressif/tools/riscv32-esp-elf/...`
+
+## Web UI and WiFi plan
+
+The first web UI lives in `firmware/web/`. It is a static, dependency-free
+control panel with:
+
+- effect selection, including the new **Curve Editor** effect;
+- sliders for speed, amplitude, min/max brightness, and timing scale;
+- a draggable dim-curve editor with Warm Breath, Slow Heartbeat, and Casino
+  Neon presets;
+- a pink LED-filament preview rendered locally in the browser;
+- hostname, WiFi SSID/password, and sync role controls.
+
+Flash-time WiFi defaults are compiled in through environment variables. The
+script defaults to the requested network:
+
+```bash
+cd firmware
+LAMP_WIFI_SSID=casino LAMP_WIFI_PASSWORD=casino0805 LAMP_HOSTNAME=filament-lamp ./flash.sh
+```
+
+The boot log now prints the compiled SSID and hostname so you can check that
+the lamp came alive with the expected identity before adding the HTTP server.
+
+For eight lamps on the same WiFi, configure exactly one lamp as **Main** and the
+others as **Follower** in the UI. The intended sync model is: the main lamp
+broadcasts a compact effect clock/config packet; followers keep their local PWM
+loop but phase-lock to the main clock, so visible effects match without making
+lamp output depend on continuous HTTP polling.
+
+### WASM for the Web UI?
+
+Yes, it is fine because WASM would run in the phone/laptop browser, not on the
+ESP32-C3. For this firmware I started with plain JavaScript because it avoids a
+second build artifact and is much smaller to serve from flash. If the curve
+editor grows complex, moving only the browser-side editor/preview logic to WASM
+is a good next step.
+
+### MikroTik dynamic DNS
+
+The `flash.sh` script resolves the lamp's hostname via the default
+gateway's DNS (the MikroTik router). To make this work automatically
+for every device on the network, the router runs a small RouterOS
+script that syncs DHCP hostnames to DNS static entries.
+
+**Setup** (one-time, on the router):
+
+```bash
+# Upload the script
+scp firmware/mikrotik-dynamic-dns.rsc admin@192.168.88.1:/
+
+# SSH in and import + schedule it
+ssh admin@192.168.88.1
+/import file-name=dynamic-dns-sync.rsc
+/system scheduler add name=dynamic-dns-sync interval=60s \
+  on-event="/import file-name=dynamic-dns-sync.rsc"
+```
+
+The script runs every 60 seconds. For every bound DHCP lease that
+has a hostname, it creates two DNS static entries on the router:
+
+- `hostname` -> IP (e.g. `filament-lamp` -> `192.168.88.131`)
+- `hostname.local` -> IP (e.g. `filament-lamp.local` -> `192.168.88.131`)
+
+Entries are idempotent -- the script won't create duplicates, and it
+updates IPs if a lease changes. DHCP bindings stay dynamic (no static
+MAC-to-IP mapping needed).
+
+**How `flash.sh` resolves hostnames**: the script queries the
+default gateway's DNS directly (`nslookup` / `dig @gateway`), then
+falls back to NSS/avahi mDNS. When the system resolver routes
+through a VPN (e.g. Tailscale), `curl --resolve` is used to bypass
+it and hit the LAN DNS directly.

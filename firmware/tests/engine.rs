@@ -5,6 +5,7 @@
 //! These tests exercise the same code that runs on the device, so
 //! regressions in the engine are caught on the host.
 
+use flickering_led_driver::config::{CurvePreset, LampConfig};
 use flickering_led_driver::dim::DimAnimator;
 use flickering_led_driver::flicker::Flicker;
 use flickering_led_driver::gamma::{gamma, DimCurve};
@@ -215,7 +216,7 @@ fn dim_animator_instant_mode() {
 #[test]
 fn all_modes_persist_round_trip() {
     use flickering_led_driver::mode::Mode::*;
-    for m in [Candle, OilLamp, Fireplace, Crystal, Steady] {
+    for m in [Candle, OilLamp, Fireplace, Crystal, Steady, CurveEditor] {
         let v = m as u8;
         let round = Mode::from_u8(v).expect("valid mode");
         assert_eq!(m, round);
@@ -225,9 +226,94 @@ fn all_modes_persist_round_trip() {
 #[test]
 fn mode_count_and_ordering() {
     let mut m = Mode::default();
-    let order = [Mode::OilLamp, Mode::Fireplace, Mode::Crystal, Mode::Steady, Mode::Candle];
+    let order = [
+        Mode::OilLamp,
+        Mode::Fireplace,
+        Mode::Crystal,
+        Mode::Steady,
+        Mode::CurveEditor,
+        Mode::Candle,
+    ];
     for &expected in &order {
         m = m.next();
         assert_eq!(m, expected);
+    }
+}
+
+#[test]
+fn default_lamp_config_uses_flash_wifi_defaults() {
+    let cfg = LampConfig::default();
+    assert_eq!(cfg.ssid_str(), "casino");
+    assert_eq!(cfg.password_str(), "casino0805");
+    assert_eq!(cfg.hostname_str(), "filament-lamp");
+}
+
+#[test]
+fn curve_presets_are_bounded_and_pinned() {
+    for preset in [
+        CurvePreset::WarmBreath,
+        CurvePreset::SlowHeartbeat,
+        CurvePreset::CasinoNeon,
+    ] {
+        let points = preset.points();
+        assert_eq!(points[0].t, 0.0);
+        assert_eq!(points[points.len() - 1].t, 1.0);
+        for pair in points.windows(2) {
+            assert!(
+                pair[0].t <= pair[1].t,
+                "{} has unsorted points",
+                preset.name()
+            );
+        }
+        for p in points {
+            assert!((0.0..=1.0).contains(&p.t));
+            assert!((0.0..=1.0).contains(&p.v));
+        }
+    }
+}
+
+#[test]
+fn effect_config_can_change_brightness_window() {
+    let mut cfg = flickering_led_driver::config::EffectConfig::preset(Mode::Candle);
+    cfg.params.min_brightness = 0.10;
+    cfg.params.max_brightness = 0.20;
+    cfg.amplitude = 0.5;
+    let mut f = Flicker::new(Mode::Candle, 0x1234);
+    f.set_effect_config(cfg);
+    for _ in 0..1_000 {
+        let v = f.tick(SAMPLE_DT_S);
+        assert!(
+            (0.09..=0.21).contains(&v),
+            "configured output out of range: {v}"
+        );
+    }
+}
+
+#[test]
+fn curve_editor_uses_curve_points() {
+    let mut cfg = flickering_led_driver::config::EffectConfig::preset(Mode::CurveEditor);
+    cfg.params.min_brightness = 0.0;
+    cfg.params.max_brightness = 1.0;
+    cfg.params.fast_amount = 0.0;
+    cfg.params.flare_per_s = 0.0;
+    cfg.params.dip_per_s = 0.0;
+    cfg.curve = [
+        flickering_led_driver::config::CurvePoint::new(0.0, 0.25),
+        flickering_led_driver::config::CurvePoint::new(0.14, 0.25),
+        flickering_led_driver::config::CurvePoint::new(0.28, 0.25),
+        flickering_led_driver::config::CurvePoint::new(0.42, 0.25),
+        flickering_led_driver::config::CurvePoint::new(0.56, 0.25),
+        flickering_led_driver::config::CurvePoint::new(0.70, 0.25),
+        flickering_led_driver::config::CurvePoint::new(0.84, 0.25),
+        flickering_led_driver::config::CurvePoint::new(1.0, 0.25),
+    ];
+    let mut f = Flicker::new(Mode::CurveEditor, 0x5678);
+    f.set_effect_config(cfg);
+    for _ in 0..100 {
+        let v = f.tick(SAMPLE_DT_S);
+        assert!(
+            (v - 0.25).abs() < 0.001,
+            "curve output should follow flat curve: {v}"
+        );
     }
 }

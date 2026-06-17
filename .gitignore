@@ -10,3 +10,6 @@ firmware/.cargo/.flash/
 .vscode/
 *.swp
 .DS_Store
+
+.worktrees/
+.codex-tmp/
