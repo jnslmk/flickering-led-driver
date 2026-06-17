@@ -1,5 +1,6 @@
 # MikroTik Dynamic DNS Sync Script
-# Upload to router and import: /import file-name=dynamic-dns-sync.rsc
+# Upload to router as dynamic-dns-sync.rsc and import:
+#   /import file-name=dynamic-dns-sync.rsc
 # Creates DNS entries (name + name.local) for every bound DHCP lease.
 # Run via scheduler every 60s:
 #   /system scheduler add name=dynamic-dns-sync interval=60s \

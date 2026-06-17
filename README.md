@@ -25,19 +25,17 @@ ground only — the ESP32 does not see 12 V.
 ## Quick start
 
 ```bash
-cd firmware
-
 # Build and flash (uses /dev/ttyACM0 by default)
-./flash.sh
+./firmware/flash.sh
 
 # Or pass an alternate port
-./flash.sh /dev/ttyUSB0
+./firmware/flash.sh /dev/ttyUSB0
 
 # Supply the hostname explicitly if you don't want the default
-./flash.sh --hostname filament-lamp
+./firmware/flash.sh --hostname filament-lamp
 
 # Or set it via the environment
-LAMP_HOSTNAME=filament-lamp ./flash.sh
+LAMP_HOSTNAME=filament-lamp ./firmware/flash.sh
 
 # Watch the boot log and periodic heartbeats. The `--chip esp32c3`
 # flag tells espflash to use the C3 ROM stub (the dev board's
@@ -71,7 +69,7 @@ wiring before powering the LED rail. The numbers come from the
 
 ## Build from scratch (no scripts)
 
-The `flash.sh` wrapper handles PATH and the linker for you, but if you
+The `firmware/flash.sh` wrapper handles PATH and the linker for you, but if you
 want to drive `cargo` yourself:
 
 ```bash
@@ -217,15 +215,14 @@ can override them either with CLI flags or with `LAMP_*` env vars. The script
 defaults to the requested network:
 
 ```bash
-cd firmware
-LAMP_WIFI_SSID=casino LAMP_WIFI_PASSWORD=casino0805 LAMP_HOSTNAME=filament-lamp ./flash.sh
+LAMP_WIFI_SSID=casino LAMP_WIFI_PASSWORD=casino0805 \
+  LAMP_HOSTNAME=filament-lamp ./firmware/flash.sh
 ```
 
 Equivalent CLI form:
 
 ```bash
-cd firmware
-./flash.sh --ssid casino --password casino0805 --hostname filament-lamp
+./firmware/flash.sh --ssid casino --password casino0805 --hostname filament-lamp
 ```
 
 The boot log now prints the compiled SSID and hostname so you can check that
@@ -257,7 +254,7 @@ is a good next step.
 
 ### MikroTik dynamic DNS
 
-The `flash.sh` script resolves the lamp's hostname via the default
+The `firmware/flash.sh` script resolves the lamp's hostname via the default
 gateway's DNS (the MikroTik router). To make this work automatically
 for every device on the network, the router runs a small RouterOS
 script that syncs DHCP hostnames to DNS static entries.
@@ -266,7 +263,7 @@ script that syncs DHCP hostnames to DNS static entries.
 
 ```bash
 # Upload the script
-scp firmware/mikrotik-dynamic-dns.rsc admin@192.168.88.1:/
+scp firmware/mikrotik-dynamic-dns.rsc admin@192.168.88.1:/dynamic-dns-sync.rsc
 
 # SSH in and import + schedule it
 ssh admin@192.168.88.1
@@ -290,3 +287,14 @@ default gateway's DNS directly (`nslookup` / `dig @gateway`), then
 falls back to NSS/avahi mDNS. When the system resolver routes
 through a VPN (e.g. Tailscale), `curl --resolve` is used to bypass
 it and hit the LAN DNS directly.
+
+**If DNS still does not resolve from your laptop**: verify the router
+entries directly from the LAN side:
+
+```bash
+nslookup filament-lamp 192.168.88.1
+dig +short @192.168.88.1 filament-lamp A
+```
+
+If those commands resolve but `http://filament-lamp/` does not, the
+problem is on the client resolver path rather than in RouterOS.
