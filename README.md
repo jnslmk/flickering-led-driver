@@ -223,6 +223,16 @@ broadcasts a compact effect clock/config packet; followers keep their local PWM
 loop but phase-lock to the main clock, so visible effects match without making
 lamp output depend on continuous HTTP polling.
 
+### OTA flashing
+
+The firmware now exposes a raw firmware upload endpoint at `POST /api/ota`.
+Upload a release `.bin` from the web UI and the lamp writes it into the next OTA
+slot, marks that slot bootable, and reboots.
+
+`firmware/flash.sh` also flashes an OTA-capable partition table and boots the
+factory slot, so the very first USB flash already prepares the device for
+subsequent WiFi updates.
+
 ### WASM for the Web UI?
 
 Yes, it is fine because WASM would run in the phone/laptop browser, not on the

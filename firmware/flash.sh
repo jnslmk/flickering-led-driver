@@ -89,8 +89,19 @@ if [[ ! -f "$BIN" ]]; then
     exit 1
 fi
 
-echo "==> flashing to $PORT"
-espflash flash --chip esp32c3 --port "$PORT" "$BIN"
+PARTITIONS="partitions.csv"
+if [[ ! -f "$PARTITIONS" ]]; then
+    echo "error: missing $PARTITIONS" >&2
+    exit 1
+fi
+
+echo "==> flashing OTA-ready factory image to $PORT"
+espflash flash \
+    --chip esp32c3 \
+    --port "$PORT" \
+    --partition-table "$PARTITIONS" \
+    --target-app-partition factory \
+    "$BIN"
 
 if [[ $RUN_MONITOR -eq 0 ]]; then
     echo "==> --no-monitor: skipping post-flash capture and probe."

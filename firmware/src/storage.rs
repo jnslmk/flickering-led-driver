@@ -28,6 +28,10 @@ impl<'d> Store<'d> {
         }
     }
 
+    pub fn flash_mut(&mut self) -> &mut FlashStorage<'d> {
+        &mut self.flash
+    }
+
     pub fn load_config(&mut self) -> Option<(LampConfig, u8)> {
         let mut buf = [0u8; SECTOR_SIZE as usize];
         if self.flash.read(SLOT_OFFSET, &mut buf).is_err() {

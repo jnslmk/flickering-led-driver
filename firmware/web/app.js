@@ -29,4 +29,15 @@ document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=()=>{curve=prese
 $('curve').addEventListener('pointerdown',e=>{const c=e.currentTarget,r=c.getBoundingClientRect();let idx=curve.reduce((best,p,i)=>{const dx=p.t*c.width-(e.clientX-r.left)*c.width/r.width,dy=(1-p.v)*c.height-(e.clientY-r.top)*c.height/r.height,d=dx*dx+dy*dy;return d<best.d?{i,d}:best},{i:0,d:1e9}).i;function move(ev){const x=(ev.clientX-r.left)/r.width,y=(ev.clientY-r.top)/r.height;curve[idx].t=idx===0?0:idx===curve.length-1?1:Math.min(Math.max(x,curve[idx-1].t+.01),curve[idx+1].t-.01);curve[idx].v=Math.min(1,Math.max(0,1-y));}function up(){removeEventListener('pointermove',move);removeEventListener('pointerup',up)}addEventListener('pointermove',move);addEventListener('pointerup',up)});
 $('configForm').onsubmit=async e=>{e.preventDefault();try{const res=await fetch('/api/config',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(state())});$('status').textContent=await res.text()}catch(err){$('status').textContent='Lamp API unavailable; preview/editing still works.\n'+JSON.stringify(state(),null,2)}};
 $('exportJson').onclick=()=>$('status').textContent=JSON.stringify(state(),null,2);
+$('otaUpload').onclick=async()=>{
+ const file=$('otaFile').files[0];
+ if(!file){$('status').textContent='Choose a firmware .bin first.';return}
+ $('status').textContent=`Uploading ${file.name} (${file.size} bytes) ...`;
+ try{
+  const res=await fetch('/api/ota',{method:'POST',headers:{'content-type':'application/octet-stream'},body:file});
+  $('status').textContent=await res.text();
+ }catch(err){
+  $('status').textContent='OTA upload failed: '+err;
+ }
+};
 updateOutputs();requestAnimationFrame(drawCurve);requestAnimationFrame(drawPreview);requestAnimationFrame(drawRealEffect);

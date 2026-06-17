@@ -38,6 +38,11 @@
         <label>Password <input id="password" maxlength="32" value="casino0805" /></label>
         <p class="hint">These values are baked during flash with LAMP_WIFI_SSID/PASSWORD; after WiFi is live, save changes through the API.</p>
       </section>
+      <section class="card wide"><h2>OTA firmware update</h2>
+        <label>Firmware binary <input id="otaFile" type="file" accept=".bin,application/octet-stream" /></label>
+        <div class="actions"><button type="button" id="otaUpload">Upload and reboot</button></div>
+        <p class="hint">Upload a release <code>.bin</code> built for this lamp, then the firmware writes it to the next OTA slot and reboots.</p>
+      </section>
       <div class="actions"><button type="submit">Save to lamp</button><button type="button" id="exportJson">Export JSON</button></div>
     </form>
     <pre id="status">Not connected yet.</pre>

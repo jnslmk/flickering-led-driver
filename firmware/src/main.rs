@@ -30,6 +30,7 @@ use embassy_executor::Spawner;
 use embassy_net::{DhcpConfig, Runner, Stack, StackResources};
 use embassy_time::{Duration as EmbassyDuration, Timer};
 use embedded_io_async::Write as _;
+use embedded_storage::{ReadStorage as _, Storage as _};
 use esp_alloc as _;
 use esp_hal::{
     clock::CpuClock,
@@ -58,6 +59,11 @@ mod storage;
 use crate::button::{Button, Press};
 use crate::storage::Store;
 use critical_section::Mutex;
+use esp_bootloader_esp_idf::{
+    ota::OtaImageState,
+    ota_updater::OtaUpdater,
+    partitions::{self, AppPartitionSubType, PartitionType},
+};
 use flickering_led_driver::config::{copy_ascii, LampConfig, SyncRole};
 use flickering_led_driver::dim::DimAnimator;
 use flickering_led_driver::flicker::Flicker;
@@ -78,6 +84,7 @@ static REQUESTED_MODE: AtomicU8 = AtomicU8::new(NO_MODE_REQUEST);
 static CURRENT_MODE: AtomicU8 = AtomicU8::new(Mode::Candle as u8);
 static CURRENT_CONFIG: Mutex<RefCell<Option<LampConfig>>> = Mutex::new(RefCell::new(None));
 static PENDING_CONFIG: Mutex<RefCell<Option<LampConfig>>> = Mutex::new(RefCell::new(None));
+static STORE: Mutex<RefCell<Option<Store<'static>>>> = Mutex::new(RefCell::new(None));
 
 #[no_mangle]
 static mut mesh_sta_auth_expire_time: u32 = 0;
@@ -150,6 +157,7 @@ async fn main(spawner: Spawner) -> ! {
     let (mut lamp_config, initial_dim_q) = store
         .load_config()
         .unwrap_or_else(|| (LampConfig::default(), 200));
+    set_store(store);
     let initial_mode = lamp_config.effect.mode;
     CURRENT_MODE.store(initial_mode as u8, Ordering::Relaxed);
     set_current_config(lamp_config);
@@ -256,7 +264,7 @@ async fn main(spawner: Spawner) -> ! {
                 lamp_config.hostname_str(),
                 lamp_config.ssid_str()
             );
-            if !store.save_config(&lamp_config, (dim.current() * 255.0) as u8) {
+            if !save_config_via_store(&lamp_config, (dim.current() * 255.0) as u8) {
                 warn!("store.save_config failed");
             }
         } else if let Some(next) = Mode::from_u8(requested) {
@@ -266,7 +274,7 @@ async fn main(spawner: Spawner) -> ! {
             CURRENT_MODE.store(next as u8, Ordering::Relaxed);
             set_current_config(lamp_config);
             info!("mode -> {} (REST)", next);
-            if !store.save_config(&lamp_config, (dim.current() * 255.0) as u8) {
+            if !save_config_via_store(&lamp_config, (dim.current() * 255.0) as u8) {
                 warn!("store.save_config failed");
             }
         }
@@ -286,7 +294,7 @@ async fn main(spawner: Spawner) -> ! {
                         CURRENT_MODE.store(next as u8, Ordering::Relaxed);
                         set_current_config(lamp_config);
                         info!("mode -> {}", next);
-                        if !store.save_config(&lamp_config, (dim.current() * 255.0) as u8) {
+                        if !save_config_via_store(&lamp_config, (dim.current() * 255.0) as u8) {
                             warn!("store.save failed");
                         }
                     }
@@ -295,7 +303,7 @@ async fn main(spawner: Spawner) -> ! {
                         let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
                         dim.set_target(target, DIM_RAMP_S);
                         info!("dim -> {} (step {})", target, dim_step_idx);
-                        if !store.save_config(&lamp_config, (target * 255.0) as u8) {
+                        if !save_config_via_store(&lamp_config, (target * 255.0) as u8) {
                             warn!("store.save failed");
                         }
                     }
@@ -309,7 +317,7 @@ async fn main(spawner: Spawner) -> ! {
                         let target = DIM_STEPS[dim_step_idx] as f32 / 255.0;
                         dim.set_target(target, DIM_RAMP_S);
                         info!("reset to defaults");
-                        let _ = store.save_config(&lamp_config, DIM_STEPS[dim_step_idx]);
+                        let _ = save_config_via_store(&lamp_config, DIM_STEPS[dim_step_idx]);
                     }
                 }
             }
@@ -367,7 +375,7 @@ async fn web_task(stack: Stack<'static>) {
     info!("http: listening on port 80");
     let mut rx = [0u8; 2048];
     let mut tx = [0u8; 4096];
-    let mut request = [0u8; 2048];
+    let mut request = [0u8; 4096];
     loop {
         let mut socket = embassy_net::tcp::TcpSocket::new(stack, &mut rx, &mut tx);
         socket.set_timeout(Some(EmbassyDuration::from_secs(8)));
@@ -375,9 +383,8 @@ async fn web_task(stack: Stack<'static>) {
             socket.abort();
             continue;
         }
-        let n = socket.read(&mut request).await.unwrap_or(0);
-        let req = core::str::from_utf8(&request[..n]).unwrap_or("");
-        handle_http(req, &mut socket).await;
+        let n = read_http_request(&mut socket, &mut request).await;
+        handle_http(&request[..n], &mut socket).await;
         Timer::after(EmbassyDuration::from_millis(100)).await;
         socket.close();
         Timer::after(EmbassyDuration::from_millis(200)).await;
@@ -385,9 +392,57 @@ async fn web_task(stack: Stack<'static>) {
     }
 }
 
-async fn handle_http(req: &str, socket: &mut embassy_net::tcp::TcpSocket<'_>) {
-    let first = req.lines().next().unwrap_or("");
-    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+async fn read_http_request(
+    socket: &mut embassy_net::tcp::TcpSocket<'_>,
+    request: &mut [u8],
+) -> usize {
+    let mut len = 0;
+    loop {
+        if header_end(&request[..len]).is_some() || len == request.len() {
+            return len;
+        }
+        let n = socket.read(&mut request[len..]).await.unwrap_or(0);
+        if n == 0 {
+            return len;
+        }
+        len += n;
+    }
+}
+
+fn header_end(req: &[u8]) -> Option<usize> {
+    req.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn request_first_line(req: &[u8]) -> Option<&str> {
+    let head_end = header_end(req)?;
+    core::str::from_utf8(&req[..head_end])
+        .ok()?
+        .lines()
+        .next()
+}
+
+fn request_headers(req: &[u8]) -> Option<&str> {
+    let head_end = header_end(req)?;
+    core::str::from_utf8(&req[..head_end]).ok()
+}
+
+fn content_length(headers: &str) -> Option<usize> {
+    for line in headers.lines().skip(1) {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
+
+async fn handle_http(req: &[u8], socket: &mut embassy_net::tcp::TcpSocket<'_>) {
+    let first = request_first_line(req).unwrap_or("");
+    let headers = request_headers(req).unwrap_or("");
+    let body = header_end(req)
+        .and_then(|i| req.get(i + 4..))
+        .unwrap_or(&[]);
+    let body_text = core::str::from_utf8(body).unwrap_or("");
     if first.starts_with("GET / ") || first.starts_with("GET /index.html ") {
         respond(
             socket,
@@ -412,14 +467,18 @@ async fn handle_http(req: &str, socket: &mut embassy_net::tcp::TcpSocket<'_>) {
     } else if first.starts_with("GET /api/config ") {
         let json = config_json();
         respond(socket, "application/json", json.as_str()).await;
+    } else if first.starts_with("GET /api/ota ") {
+        respond_ota_status(socket).await;
     } else if first.starts_with("GET /api/effect") || first.starts_with("POST /api/effect") {
-        let mode = parse_mode(first).or_else(|| parse_mode(body));
+        let mode = parse_mode(first).or_else(|| parse_mode(body_text));
         respond_mode(socket, mode).await;
     } else if first.starts_with("PUT /api/config") || first.starts_with("POST /api/config") {
         let mut cfg = get_current_config();
-        apply_config_body(body, &mut cfg);
+        apply_config_body(body_text, &mut cfg);
         stage_config(cfg);
         respond_config_saved(socket, cfg).await;
+    } else if first.starts_with("POST /api/ota ") {
+        handle_ota_upload(req, headers, socket).await;
     } else {
         write_response(socket, 404, "text/plain; charset=utf-8", "not found").await;
     }
@@ -433,7 +492,7 @@ fn config_json() -> heapless::String<768> {
     let mut out = heapless::String::new();
     let _ = write!(
         &mut out,
-        "{{\"hostname\":\"{}\",\"ssid\":\"{}\",\"mode\":\"{}\",\"syncRole\":\"{:?}\",\"effect\":{{\"speed\":{},\"amplitude\":{},\"min\":{},\"max\":{},\"timingScale\":{}}},\"api\":{{\"effect\":\"/api/effect?mode=Candle\"}}}}",
+        "{{\"hostname\":\"{}\",\"ssid\":\"{}\",\"mode\":\"{}\",\"syncRole\":\"{:?}\",\"effect\":{{\"speed\":{},\"amplitude\":{},\"min\":{},\"max\":{},\"timingScale\":{}}},\"api\":{{\"effect\":\"/api/effect?mode=Candle\",\"ota\":\"/api/ota\"}}}}",
         lamp.hostname_str(), lamp.ssid_str(), lamp.effect.mode.name(), lamp.sync_role,
         lamp.effect.speed, lamp.effect.amplitude, lamp.effect.params.min_brightness,
         lamp.effect.params.max_brightness, lamp.effect.timing_scale
@@ -461,6 +520,240 @@ fn stage_config(cfg: LampConfig) {
 
 fn take_pending_config() -> Option<LampConfig> {
     critical_section::with(|cs| PENDING_CONFIG.borrow_ref_mut(cs).take())
+}
+
+fn set_store(store: Store<'static>) {
+    critical_section::with(|cs| STORE.borrow_ref_mut(cs).replace(store));
+}
+
+fn with_store<R>(f: impl FnOnce(&mut Store<'static>) -> R) -> Option<R> {
+    critical_section::with(|cs| {
+        let mut borrow = STORE.borrow_ref_mut(cs);
+        let store = borrow.as_mut()?;
+        Some(f(store))
+    })
+}
+
+fn save_config_via_store(cfg: &LampConfig, dim_q: u8) -> bool {
+    with_store(|store| store.save_config(cfg, dim_q)).unwrap_or(false)
+}
+
+fn ota_slot_name(slot: AppPartitionSubType) -> &'static str {
+    match slot {
+        AppPartitionSubType::Factory => "factory",
+        AppPartitionSubType::Ota0 => "ota_0",
+        AppPartitionSubType::Ota1 => "ota_1",
+        AppPartitionSubType::Ota2 => "ota_2",
+        AppPartitionSubType::Ota3 => "ota_3",
+        AppPartitionSubType::Ota4 => "ota_4",
+        AppPartitionSubType::Ota5 => "ota_5",
+        AppPartitionSubType::Ota6 => "ota_6",
+        AppPartitionSubType::Ota7 => "ota_7",
+        AppPartitionSubType::Ota8 => "ota_8",
+        AppPartitionSubType::Ota9 => "ota_9",
+        AppPartitionSubType::Ota10 => "ota_10",
+        AppPartitionSubType::Ota11 => "ota_11",
+        AppPartitionSubType::Ota12 => "ota_12",
+        AppPartitionSubType::Ota13 => "ota_13",
+        AppPartitionSubType::Ota14 => "ota_14",
+        AppPartitionSubType::Ota15 => "ota_15",
+        AppPartitionSubType::Test => "test",
+    }
+}
+
+fn ota_next_slot() -> Option<(AppPartitionSubType, usize)> {
+    with_store(|store| {
+        let mut partition_table = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
+        let mut updater = OtaUpdater::new(store.flash_mut(), &mut partition_table).ok()?;
+        let (partition, slot) = updater.next_partition().ok()?;
+        Some((slot, partition.capacity()))
+    })
+    .flatten()
+}
+
+fn ota_write_chunk(slot: AppPartitionSubType, offset: usize, bytes: &[u8]) -> bool {
+    with_store(|store| {
+        let mut partition_table = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
+        let pt = partitions::read_partition_table(store.flash_mut(), &mut partition_table).ok()?;
+        let partition = pt.find_partition(PartitionType::App(slot)).ok()??;
+        let mut region = partition.as_embedded_storage(store.flash_mut());
+        region.write(offset as u32, bytes).ok()?;
+        Some(())
+    })
+    .flatten()
+    .is_some()
+}
+
+fn ota_activate(slot: AppPartitionSubType) -> bool {
+    with_store(|store| {
+        let mut partition_table = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
+        let mut updater = OtaUpdater::new(store.flash_mut(), &mut partition_table).ok()?;
+        updater.ota_data().ok()?.set_current_app_partition(slot).ok()?;
+        updater
+            .ota_data()
+            .ok()?
+            .set_current_ota_state(OtaImageState::New)
+            .ok()?;
+        Some(())
+    })
+    .flatten()
+    .is_some()
+}
+
+async fn respond_ota_status(socket: &mut embassy_net::tcp::TcpSocket<'_>) {
+    let mut json = heapless::String::<256>::new();
+    if let Some((slot, capacity)) = ota_next_slot() {
+        let _ = write!(
+            &mut json,
+            "{{\"ok\":true,\"enabled\":true,\"nextSlot\":\"{}\",\"capacity\":{}}}",
+            ota_slot_name(slot),
+            capacity
+        );
+    } else {
+        let _ = write!(&mut json, "{{\"ok\":false,\"enabled\":false}}");
+    }
+    respond(socket, "application/json", json.as_str()).await;
+}
+
+async fn handle_ota_upload(
+    req: &[u8],
+    headers: &str,
+    socket: &mut embassy_net::tcp::TcpSocket<'_>,
+) {
+    let Some(content_length) = content_length(headers) else {
+        write_response(
+            socket,
+            411,
+            "application/json",
+            "{\"ok\":false,\"error\":\"missing content-length\"}",
+        )
+        .await;
+        return;
+    };
+
+    let Some((target_slot, capacity)) = ota_next_slot() else {
+        write_response(
+            socket,
+            503,
+            "application/json",
+            "{\"ok\":false,\"error\":\"ota unavailable\"}",
+        )
+        .await;
+        return;
+    };
+
+    if content_length == 0 {
+        write_response(
+            socket,
+            400,
+            "application/json",
+            "{\"ok\":false,\"error\":\"empty firmware image\"}",
+        )
+        .await;
+        return;
+    }
+    if content_length > capacity {
+        let mut json = heapless::String::<192>::new();
+        let _ = write!(
+            &mut json,
+            "{{\"ok\":false,\"error\":\"firmware too large\",\"capacity\":{},\"requested\":{}}}",
+            capacity,
+            content_length
+        );
+        write_response(socket, 413, "application/json", json.as_str()).await;
+        return;
+    }
+
+    let body = header_end(req).and_then(|i| req.get(i + 4..)).unwrap_or(&[]);
+    let mut received = 0usize;
+    let mut pending = [0u8; 4096];
+    let mut pending_len = 0usize;
+    let mut body_prefix = body;
+    let mut socket_buf = [0u8; 1024];
+
+    while received < content_length {
+        let source = if !body_prefix.is_empty() {
+            let chunk = body_prefix;
+            body_prefix = &[];
+            chunk
+        } else {
+            let n = socket.read(&mut socket_buf).await.unwrap_or(0);
+            if n == 0 {
+                write_response(
+                    socket,
+                    400,
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"unexpected end of upload\"}",
+                )
+                .await;
+                return;
+            }
+            &socket_buf[..n]
+        };
+
+        let mut source = source;
+        while !source.is_empty() && received < content_length {
+            let take = source
+                .len()
+                .min(content_length - received)
+                .min(pending.len() - pending_len);
+            pending[pending_len..pending_len + take].copy_from_slice(&source[..take]);
+            pending_len += take;
+            received += take;
+            source = &source[take..];
+
+            if pending_len == pending.len() {
+                let offset = received - pending_len;
+                if !ota_write_chunk(target_slot, offset, &pending[..pending_len]) {
+                    write_response(
+                        socket,
+                        500,
+                        "application/json",
+                        "{\"ok\":false,\"error\":\"flash write failed\"}",
+                    )
+                    .await;
+                    return;
+                }
+                pending_len = 0;
+            }
+        }
+    }
+
+    if pending_len > 0 {
+        let offset = received - pending_len;
+        if !ota_write_chunk(target_slot, offset, &pending[..pending_len]) {
+            write_response(
+                socket,
+                500,
+                "application/json",
+                "{\"ok\":false,\"error\":\"flash write failed\"}",
+            )
+            .await;
+            return;
+        }
+    }
+
+    if !ota_activate(target_slot) {
+        write_response(
+            socket,
+            500,
+            "application/json",
+            "{\"ok\":false,\"error\":\"failed to activate ota slot\"}",
+        )
+        .await;
+        return;
+    }
+
+    let mut json = heapless::String::<256>::new();
+    let _ = write!(
+        &mut json,
+        "{{\"ok\":true,\"rebooting\":true,\"slot\":\"{}\",\"bytes\":{}}}",
+        ota_slot_name(target_slot),
+        received
+    );
+    respond(socket, "application/json", json.as_str()).await;
+    Timer::after(EmbassyDuration::from_millis(250)).await;
+    esp_hal::system::software_reset();
 }
 
 fn apply_config_body(body: &str, cfg: &mut LampConfig) {
@@ -596,6 +889,10 @@ async fn write_response(
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     };
     let mut header = heapless::String::<256>::new();
