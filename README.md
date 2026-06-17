@@ -33,6 +33,12 @@ cd firmware
 # Or pass an alternate port
 ./flash.sh /dev/ttyUSB0
 
+# Supply the hostname explicitly if you don't want the default
+./flash.sh --hostname filament-lamp
+
+# Or set it via the environment
+LAMP_HOSTNAME=filament-lamp ./flash.sh
+
 # Watch the boot log and periodic heartbeats. The `--chip esp32c3`
 # flag tells espflash to use the C3 ROM stub (the dev board's
 # built-in USB-Serial/JTAG). The `--port` flag selects which serial
@@ -206,12 +212,20 @@ control panel with:
 - a pink LED-filament preview rendered locally in the browser;
 - hostname, WiFi SSID/password, and sync role controls.
 
-Flash-time WiFi defaults are compiled in through environment variables. The
-script defaults to the requested network:
+Flash-time WiFi defaults are compiled in through environment variables. You
+can override them either with CLI flags or with `LAMP_*` env vars. The script
+defaults to the requested network:
 
 ```bash
 cd firmware
 LAMP_WIFI_SSID=casino LAMP_WIFI_PASSWORD=casino0805 LAMP_HOSTNAME=filament-lamp ./flash.sh
+```
+
+Equivalent CLI form:
+
+```bash
+cd firmware
+./flash.sh --ssid casino --password casino0805 --hostname filament-lamp
 ```
 
 The boot log now prints the compiled SSID and hostname so you can check that
