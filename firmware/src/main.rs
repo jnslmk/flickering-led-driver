@@ -30,7 +30,7 @@ use embassy_executor::Spawner;
 use embassy_net::{DhcpConfig, Runner, Stack, StackResources};
 use embassy_time::{Duration as EmbassyDuration, Timer};
 use embedded_io_async::Write as _;
-use embedded_storage::{ReadStorage as _, Storage as _};
+use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use esp_alloc as _;
 use esp_hal::{
     clock::CpuClock,
@@ -597,7 +597,20 @@ fn ota_write_chunk(slot: AppPartitionSubType, offset: usize, bytes: &[u8]) -> bo
         let pt = partitions::read_partition_table(store.flash_mut(), &mut partition_table).ok()?;
         let partition = pt.find_partition(PartitionType::App(slot)).ok()??;
         let mut region = partition.as_embedded_storage(store.flash_mut());
-        region.write(offset as u32, bytes).ok()?;
+        NorFlash::write(&mut region, offset as u32, bytes).ok()?;
+        Some(())
+    })
+    .flatten()
+    .is_some()
+}
+
+fn ota_erase_partition(slot: AppPartitionSubType, capacity: usize) -> bool {
+    with_store(|store| {
+        let mut partition_table = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
+        let pt = partitions::read_partition_table(store.flash_mut(), &mut partition_table).ok()?;
+        let partition = pt.find_partition(PartitionType::App(slot)).ok()??;
+        let mut region = partition.as_embedded_storage(store.flash_mut());
+        NorFlash::erase(&mut region, 0, capacity as u32).ok()?;
         Some(())
     })
     .flatten()
@@ -684,6 +697,19 @@ async fn handle_ota_upload(
             capacity, content_length
         );
         write_response(socket, 413, "application/json", json.as_str()).await;
+        return;
+    }
+
+    // OTA writes are not guaranteed to flip stale bits back to 1, so
+    // erase the target slot before streaming the new image into it.
+    if !ota_erase_partition(target_slot, capacity) {
+        write_response(
+            socket,
+            500,
+            "application/json",
+            "{\"ok\":false,\"error\":\"flash erase failed\"}",
+        )
+        .await;
         return;
     }
 
